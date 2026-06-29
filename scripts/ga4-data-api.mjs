@@ -5,8 +5,8 @@ import path from 'node:path';
 const { BetaAnalyticsDataClient } = analyticsData;
 
 export const GA4_CONFIG = {
-  propertyId: process.env.GA4_PROPERTY_ID || '307925613',
-  accountId: process.env.GA4_ACCOUNT_ID || '44615111',
+  propertyId: process.env.GA4_PROPERTY_ID || '',
+  accountId: process.env.GA4_ACCOUNT_ID || '',
   eventName: process.env.GA4_EVENT_NAME || 'click',
   dimensions: {
     eventCategory: process.env.GA4_DIMENSION_EVENT_CATEGORY || 'customEvent:event_category',
@@ -14,7 +14,7 @@ export const GA4_CONFIG = {
     eventLabel: process.env.GA4_DIMENSION_EVENT_LABEL || 'customEvent:event_label',
     hostname: process.env.GA4_DIMENSION_HOSTNAME || 'hostName',
   },
-  mobileHostname: process.env.GA4_MOBILE_HOSTNAME || 'm.shop.tworld.co.kr',
+  mobileHostname: process.env.GA4_MOBILE_HOSTNAME || '',
 };
 
 let cachedClient = null;
@@ -25,6 +25,9 @@ export async function queryGa4Metrics({ targetId, startDate, endDate }) {
   validateDate(endDate, 'endDate');
   if (startDate > endDate) {
     throw new Error('startDate must be earlier than or equal to endDate.');
+  }
+  if (!GA4_CONFIG.propertyId) {
+    throw new Error('GA4_PROPERTY_ID is required.');
   }
 
   const keyFilename = await findGa4CredentialFile();
@@ -44,15 +47,18 @@ export async function queryGa4Metrics({ targetId, startDate, endDate }) {
             stringFilter: { matchType: 'EXACT', value: GA4_CONFIG.eventName },
           },
         },
-        {
-          filter: {
-            fieldName: GA4_CONFIG.dimensions.eventCategory,
-            stringFilter: { matchType: 'EXACT', value: eventCategory },
-          },
-        },
       ],
     },
   };
+
+  if (eventCategory) {
+    dimensionFilter.andGroup.expressions.push({
+      filter: {
+        fieldName: GA4_CONFIG.dimensions.eventCategory,
+        stringFilter: { matchType: 'EXACT', value: eventCategory },
+      },
+    });
+  }
 
   if (hostname) {
     dimensionFilter.andGroup.expressions.push({
@@ -126,12 +132,16 @@ export async function findGa4CredentialFile() {
   }
 
   const entries = await fs.readdir(process.cwd()).catch(() => []);
-  const keyFile = entries.find((entry) => /^skt-otw-ua-.*\.json$/i.test(entry));
+  const keyFile = entries.find((entry) => /(ga4|analytics|service-account).*\.json$/i.test(entry));
   return keyFile ? path.resolve(keyFile) : null;
 }
 
 export function ga4CategoryForTargetId(targetId) {
-  return String(targetId).includes('mobile') ? 'MTWD_main' : 'TWD_main';
+  if (String(targetId).includes('mobile')) {
+    return process.env.GA4_MOBILE_EVENT_CATEGORY || process.env.GA4_EVENT_CATEGORY || '';
+  }
+
+  return process.env.GA4_PC_EVENT_CATEGORY || process.env.GA4_EVENT_CATEGORY || '';
 }
 
 export function ga4HostnameForTargetId(targetId) {

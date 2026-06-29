@@ -8,28 +8,33 @@ import { GA4_CONFIG, makeGa4MetricKey } from './ga4-data-api.mjs';
 const OUTPUT_ROOT = path.resolve('snapshots');
 const RUN_ID = process.env.RUN_ID || timestampForPath(new Date());
 const RUN_DIR = path.join(OUTPUT_ROOT, RUN_ID);
+const TARGET_URL = process.env.TARGET_URL || 'https://www.gentlemonster.com/us/en';
+const TARGET_LOCALE = process.env.TARGET_LOCALE || 'en-US';
+const TARGET_TIMEZONE = process.env.TARGET_TIMEZONE || 'America/New_York';
+const TRACKING_ATTRIBUTE_SELECTOR = '[data-category], [data-action], [data-area], [data-label]';
+const GA4_METRICS_ENABLED = process.env.GA4_METRICS_ENABLED === 'true';
 
 const targets = [
   {
     id: 'mobile-main',
-    label: 'T world Shop Mobile Main',
-    url: 'https://m.shop.tworld.co.kr/shop/main',
+    label: 'Gentle Monster Mobile Main',
+    url: TARGET_URL,
     context: {
       ...devices['iPhone 13'],
       deviceScaleFactor: 1,
-      locale: 'ko-KR',
-      timezoneId: 'Asia/Seoul',
+      locale: TARGET_LOCALE,
+      timezoneId: TARGET_TIMEZONE,
     },
   },
   {
     id: 'pc-main',
-    label: 'T world Shop PC Main',
-    url: 'https://shop.tworld.co.kr/shop/main',
+    label: 'Gentle Monster PC Main',
+    url: TARGET_URL,
     context: {
       viewport: { width: 1440, height: 1100 },
       deviceScaleFactor: 1,
-      locale: 'ko-KR',
-      timezoneId: 'Asia/Seoul',
+      locale: TARGET_LOCALE,
+      timezoneId: TARGET_TIMEZONE,
       userAgent:
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     },
@@ -95,8 +100,8 @@ function validateCaptureSummaries(capturedTargets) {
       errors.push(`${target.id}: ${target.loadError}`);
     }
 
-    if (Number(target.counts?.contentDomGaLabelElements || 0) <= 0) {
-      errors.push(`${target.id}: no GA DOM elements were captured`);
+    if (Number(target.counts?.contentDomAttributeElements || target.counts?.contentDomGaLabelElements || 0) <= 0) {
+      errors.push(`${target.id}: no tracking attribute DOM elements were captured`);
     }
 
     const contentHtml = target.archives?.contentHtml;
@@ -160,7 +165,9 @@ async function captureTarget(browserInstance, target) {
     await dismissPopups(page);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.waitForTimeout(1_000);
+    await dismissPopups(page);
     await freezePageMotion(page);
+    await prepareNavigationForCapture(page, target.id);
   } catch (error) {
     loadError = error instanceof Error ? error.message : String(error);
   }
@@ -242,6 +249,15 @@ async function dismissPopups(page) {
         'dialog',
         '[role="dialog"]',
         '[aria-modal="true"]',
+        '[data-testid*="cookie" i]',
+        '[id*="cookie" i]',
+        '[class*="cookie" i]',
+        '[id*="onetrust" i]',
+        '[class*="onetrust" i]',
+        '[id*="country" i]',
+        '[class*="country" i]',
+        '[id*="region" i]',
+        '[class*="region" i]',
         '[class*="popup" i]',
         '[id*="popup" i]',
         '[class*="modal" i]',
@@ -253,7 +269,9 @@ async function dismissPopups(page) {
       ].join(',');
 
       const closePattern =
-        /(닫기|닫음|close|closed|오늘\s*하루|하루\s*동안|다시\s*보지|보지\s*않|그만\s*보기|×|✕|x)/i;
+        /(닫기|닫음|close|closed|accept|agree|allow|confirm|continue|save|ok|got it|오늘\s*하루|하루\s*동안|다시\s*보지|보지\s*않|그만\s*보기|×|✕|x)/i;
+      const popupTextPattern =
+        /(select your country|country\s*\/\s*region|country\/region|changing your location|cookie|cookies|privacy preferences|consent|onetrust)/i;
 
       const isVisible = (element) => {
         if (!(element instanceof Element)) return false;
@@ -268,7 +286,9 @@ async function dismissPopups(page) {
         );
       };
 
-      const visiblePopupRoots = Array.from(document.querySelectorAll(popupRootSelector)).filter(isVisible);
+      const visiblePopupRoots = Array.from(document.querySelectorAll(popupRootSelector)).filter(
+        (element) => isVisible(element) && looksLikePopup(element),
+      );
       const candidates = Array.from(
         document.querySelectorAll(
           'button,a,[role="button"],input[type="button"],input[type="submit"],label,[onclick],[aria-label],[title]',
@@ -276,7 +296,7 @@ async function dismissPopups(page) {
       ).filter(isVisible);
 
       for (const candidate of candidates) {
-        const popupRoot = candidate.closest(popupRootSelector);
+        const popupRoot = candidate.closest(popupRootSelector) || closestTextPopup(candidate);
         if (!popupRoot || !visiblePopupRoots.includes(popupRoot)) continue;
 
         const text = [
@@ -298,7 +318,11 @@ async function dismissPopups(page) {
       }
 
       let removed = 0;
-      for (const popupRoot of visiblePopupRoots) {
+      const textPopupRoots = Array.from(document.body.querySelectorAll('body > *, body > * > *')).filter(
+        (element) => isVisible(element) && popupTextPattern.test(getElementText(element)) && looksLikePopup(element),
+      );
+
+      for (const popupRoot of new Set([...visiblePopupRoots, ...textPopupRoots])) {
         const rect = popupRoot.getBoundingClientRect();
         const style = window.getComputedStyle(popupRoot);
         const zIndex = Number.parseInt(style.zIndex || '0', 10);
@@ -317,6 +341,40 @@ async function dismissPopups(page) {
 
       return removed ? { action: 'removed', count: removed } : null;
 
+      function closestTextPopup(element) {
+        let current = element;
+        while (current && current !== document.body && current !== document.documentElement) {
+          if (popupTextPattern.test(getElementText(current)) && looksLikePopup(current)) return current;
+          current = current.parentElement;
+        }
+        return null;
+      }
+
+      function looksLikePopup(element) {
+        const rect = element.getBoundingClientRect();
+        const style = window.getComputedStyle(element);
+        const zIndex = Number.parseInt(style.zIndex || '0', 10);
+        const fixedLike = style.position === 'fixed' || style.position === 'sticky' || style.position === 'absolute';
+        const textMatches = popupTextPattern.test(getElementText(element));
+        const inViewport = rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth;
+        return textMatches && inViewport && (fixedLike || zIndex >= 10 || element.matches('dialog,[role="dialog"],[aria-modal="true"]'));
+      }
+
+      function getElementText(element) {
+        return [
+          element.textContent,
+          element.getAttribute?.('aria-label'),
+          element.getAttribute?.('title'),
+          element.getAttribute?.('id'),
+          element.getAttribute?.('class'),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 2000);
+      }
+
       function unlockInlineScroll() {
         for (const element of [document.documentElement, document.body]) {
           if (element.style.overflow === 'hidden') element.style.overflow = '';
@@ -328,6 +386,81 @@ async function dismissPopups(page) {
     if (!result) return;
     await page.waitForTimeout(700);
   }
+}
+
+async function prepareNavigationForCapture(page, pageId) {
+  await page.evaluate(({ snapshotPageId }) => {
+    const isMobileTarget = /mobile|mo/i.test(snapshotPageId);
+    const navs = Array.from(document.querySelectorAll('nav')).filter((nav) =>
+      nav.querySelector('[data-category="Navigation"], [data-category="navigation"]'),
+    );
+
+    for (const nav of navs) nav.removeAttribute('data-ga-current-nav');
+
+    if (isMobileTarget) {
+      for (const nav of navs) {
+        if (isMobileNav(nav)) nav.setAttribute('data-ga-current-nav', 'mobile');
+      }
+      return;
+    }
+
+    const visibleNavs = navs.filter(isLayoutVisible);
+    const currentNavs = visibleNavs.length
+      ? visibleNavs
+      : navs.filter((nav) => /Header_(large|largest|middle|small)-pc-nav/.test(String(nav.className || '')));
+
+    document.querySelectorAll('.header-wrapper').forEach((header) => {
+      header.setAttribute('data-open', 'true');
+    });
+
+    for (const nav of currentNavs) {
+      nav.setAttribute('data-ga-current-nav', 'pc');
+      expandDesktopSubmenus(nav);
+    }
+
+    function expandDesktopSubmenus(nav) {
+      const containers = Array.from(nav.querySelectorAll('div')).filter((element) =>
+        element.querySelector('[data-category="Navigation"], [data-category="navigation"]'),
+      );
+
+      for (const element of containers) {
+        const style = window.getComputedStyle(element);
+        const className = String(element.className || '');
+        const looksLikeSubmenu =
+          style.position === 'absolute' ||
+          className.includes('overflow-hidden') ||
+          element.style.height === '0px' ||
+          element.style.height === '0';
+        if (!looksLikeSubmenu) continue;
+
+        element.style.height = Math.max(element.scrollHeight, 1) + 'px';
+        element.style.maxHeight = 'none';
+        element.style.overflow = 'visible';
+        element.style.opacity = '1';
+        element.style.visibility = 'visible';
+        element.style.transitionDuration = '0ms';
+        element.style.transitionProperty = 'none';
+      }
+    }
+
+    function isLayoutVisible(element) {
+      const style = window.getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      return (
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        Number(style.opacity || '1') > 0 &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    }
+
+    function isMobileNav(nav) {
+      return String(nav.className || '').includes('Header_mobile-nav');
+    }
+  }, { snapshotPageId: pageId });
+
+  await page.waitForTimeout(250);
 }
 
 async function autoScroll(page) {
@@ -363,7 +496,7 @@ async function freezePageMotion(page) {
       } catch {}
     });
 
-    document.querySelectorAll('[ga_label="정지"], .swiper-btn-stop').forEach((element) => {
+    document.querySelectorAll('[data-label="Pause"], [data-label="정지"], .swiper-btn-stop').forEach((element) => {
       try {
         const rect = element.getBoundingClientRect();
         const style = window.getComputedStyle(element);
@@ -637,6 +770,8 @@ async function buildClonedHtml(page, options) {
       if (element.style?.overflowY === 'hidden') element.style.overflowY = '';
     }
 
+    removeBlockedPopups(clone);
+
     if (overlayElements?.length) {
       injectGaOverlay(head, body, overlayElements);
     }
@@ -674,6 +809,74 @@ async function buildClonedHtml(page, options) {
         style.textContent = css;
         link.replaceWith(style);
       });
+    }
+
+    function removeBlockedPopups(root) {
+      const popupRootSelector = [
+        'dialog',
+        '[role="dialog"]',
+        '[aria-modal="true"]',
+        '[data-testid*="cookie" i]',
+        '[id*="cookie" i]',
+        '[class*="cookie" i]',
+        '[id*="onetrust" i]',
+        '[class*="onetrust" i]',
+        '[id*="country" i]',
+        '[class*="country" i]',
+        '[id*="region" i]',
+        '[class*="region" i]',
+        '[class*="popup" i]',
+        '[id*="popup" i]',
+        '[class*="modal" i]',
+        '[id*="modal" i]',
+        '[class*="layer-pop" i]',
+        '[class*="layer_popup" i]',
+      ].join(',');
+      const popupTextPattern =
+        /(select your country|country\s*\/\s*region|country\/region|changing your location|cookie|cookies|privacy preferences|consent|onetrust)/i;
+
+      for (const element of Array.from(root.querySelectorAll(popupRootSelector))) {
+        if (isNamedPopupNode(element) || (popupTextPattern.test(getElementText(element)) && isLikelyOverlayNode(element))) {
+          element.remove();
+        }
+      }
+
+      for (const element of Array.from(root.querySelectorAll('body > *, body > * > *'))) {
+        if (popupTextPattern.test(getElementText(element)) && isLikelyOverlayNode(element)) {
+          element.remove();
+        }
+      }
+
+      function isLikelyOverlayNode(element) {
+        const style = element.getAttribute('style') || '';
+        const className = element.getAttribute('class') || '';
+        const id = element.getAttribute('id') || '';
+        return /fixed|absolute|sticky|z-\[|z-index|modal|popup|cookie|onetrust/i.test(
+          `${style} ${className} ${id}`,
+        );
+      }
+
+      function isNamedPopupNode(element) {
+        const style = element.getAttribute('style') || '';
+        const className = element.getAttribute('class') || '';
+        const id = element.getAttribute('id') || '';
+        return /modal|popup|dialog|layer-pop|cookie|onetrust/i.test(`${style} ${className} ${id}`);
+      }
+
+      function getElementText(element) {
+        return [
+          element.textContent,
+          element.getAttribute?.('aria-label'),
+          element.getAttribute?.('title'),
+          element.getAttribute?.('id'),
+          element.getAttribute?.('class'),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 2000);
+      }
     }
 
     function injectGaOverlay(nextHead, nextBody, items) {
@@ -754,7 +957,7 @@ async function buildClonedHtml(page, options) {
           box.rel = 'noreferrer';
         }
         box.dataset.index = String(item.index);
-        box.title = `${item.index}. ${item.ga_action || '(missing)'} / ${item.ga_label}`;
+        box.title = `${item.index}. ${item.ga_category || '(missing)'} / ${item.ga_action || '(missing)'} / ${item.ga_area || '(missing)'} / ${item.ga_label || '(missing)'}`;
         box.style.left = `${rect.x}px`;
         box.style.top = `${rect.y}px`;
         box.style.width = `${Math.max(rect.width, 1)}px`;
@@ -764,7 +967,7 @@ async function buildClonedHtml(page, options) {
 
       const panel = document.createElement('div');
       panel.id = 'ga-snapshot-overlay-panel';
-      panel.innerHTML = '<strong>GA Overlay</strong><div>주황색 박스는 현재 화면 기준 ga_label 요소입니다.</div>';
+      panel.innerHTML = '<strong>GA Overlay</strong><div>주황색 박스는 현재 화면 기준 data-category/data-action/data-area/data-label 요소입니다.</div>';
 
       nextBody.append(overlayRoot, panel);
     }
@@ -776,16 +979,20 @@ function groupElementsByAction(elements) {
   const groupByAction = new Map();
 
   for (const item of elements) {
+    const category = item.ga_category || '(missing)';
     const action = item.ga_action || '(missing)';
-    let group = groupByAction.get(action);
+    const key = `${category}::${action}`;
+    let group = groupByAction.get(key);
 
     if (!group) {
       group = {
         id: `group-${groups.length + 1}`,
+        category,
         action,
+        label: `${category} / ${action}`,
         items: [],
       };
-      groupByAction.set(action, group);
+      groupByAction.set(key, group);
       groups.push(group);
     }
 
@@ -802,10 +1009,10 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
     .map(
       (group) => `
         <tr class="group-row" data-group-id="${escapeHtml(group.id)}">
-          <td colspan="3">
+          <td colspan="5">
             <button class="group-toggle" type="button">
               <span class="group-state">[-]</span>
-              <span>${escapeHtml(group.action)}</span>
+              <span>${escapeHtml(group.label)}</span>
               <small>${group.items.length} items</small>
             </button>
           </td>
@@ -816,7 +1023,9 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
               <tr data-index="${item.index}" data-snapshot-id="${escapeHtml(item.snapshotId || '')}" data-period-key="${escapeHtml(
                 item.periodKey || item.stableKey || '',
               )}" data-group-id="${escapeHtml(group.id)}">
+                <td><code>${escapeHtml(item.ga_category || '(missing)')}</code></td>
                 <td><code>${escapeHtml(item.ga_action || '(missing)')}</code></td>
+                <td><code>${escapeHtml(item.ga_area || '')}</code></td>
                 <td><code>${escapeHtml(item.ga_label)}</code></td>
                 <td>${item.href ? '<span class="href-pill">link</span>' : ''}</td>
               </tr>`,
@@ -930,6 +1139,7 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
     }
 
     iframe {
+      flex: 0 0 auto;
       display: block;
       width: 100%;
       height: 100%;
@@ -1188,12 +1398,12 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
         <h1>GA Attributes</h1>
         <div class="meta">
           <span>${escapeHtml(target.id)}</span>
-          <span>${elements.length} DOM labels</span>
+          <span>${elements.length} DOM attributes</span>
           <span>${escapeHtml(pageMeta.url)}</span>
         </div>
       </div>
       <div class="toolbar">
-        <input id="filterInput" type="search" placeholder="ga_action, ga_label 검색">
+        <input id="filterInput" type="search" placeholder="data-category, data-action, data-area, data-label 검색">
         <div class="toolbar-actions">
           <button id="expandAll" type="button">전체 펼치기</button>
           <button id="collapseAll" type="button">전체 접기</button>
@@ -1203,8 +1413,10 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
         <table>
           <thead>
             <tr>
-              <th>ga_action</th>
-              <th>ga_label</th>
+              <th>data-category</th>
+              <th>data-action</th>
+              <th>data-area</th>
+              <th>data-label</th>
               <th>Href</th>
             </tr>
           </thead>
@@ -1248,10 +1460,19 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
     installSplitter();
 
     function fitPreview() {
-      if (isMobilePreview || !preview) return;
+      if (!preview) return;
+
+      if (isMobilePreview) {
+        frame.style.width = sourceViewportWidth + 'px';
+        frame.style.minWidth = sourceViewportWidth + 'px';
+        frame.style.height = '100%';
+        frame.style.transform = 'none';
+        return;
+      }
 
       const scale = Math.min(1, preview.clientWidth / sourceViewportWidth);
       frame.style.width = sourceViewportWidth + 'px';
+      frame.style.minWidth = '';
       frame.style.height = Math.ceil(preview.clientHeight / scale) + 'px';
       frame.style.transform = 'scale(' + scale + ')';
     }
@@ -1348,7 +1569,9 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
       for (const row of itemRows) {
         const item = itemByIndex.get(row.dataset.index);
         const haystack = [
+          item?.ga_category,
           item?.ga_action,
+          item?.ga_area,
           item?.ga_label,
           item?.href,
         ].filter(Boolean).join(' ').toLowerCase();
@@ -1412,10 +1635,12 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
       }
 
       return items.find((item) => {
+        if (payload.ga_category && item.ga_category !== payload.ga_category) return false;
         if (payload.ga_label && item.ga_label !== payload.ga_label) return false;
         if (payload.ga_action && item.ga_action !== payload.ga_action) return false;
+        if (payload.ga_area && item.ga_area !== payload.ga_area) return false;
         if (payload.href && item.href !== payload.href) return false;
-        return payload.ga_label || payload.ga_action || payload.href;
+        return payload.ga_category || payload.ga_label || payload.ga_action || payload.ga_area || payload.href;
       });
     }
 
@@ -1437,7 +1662,7 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
       );
 
       const style = doc.createElement('style');
-      style.textContent = 'a, button, [role="button"], [ga_label] { cursor: pointer !important; }';
+      style.textContent = 'a, button, [role="button"], [data-category], [data-action], [data-area], [data-label] { cursor: pointer !important; }';
       doc.head?.append(style);
     }
 
@@ -1454,15 +1679,31 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
         if (itemBySnapshotId.has(highlightId)) return itemBySnapshotId.get(highlightId);
       }
 
-      const labelElement = target.closest('[ga_label]');
+      const labelElement = target.closest('[data-category], [data-action], [data-area], [data-label]');
       if (!labelElement) return null;
 
-      const gaLabel = labelElement.getAttribute('ga_label') || '';
-      const gaAction = labelElement.closest('[ga_action]')?.getAttribute('ga_action') || null;
+      const gaCategory = labelElement.getAttribute('data-category') || '';
+      const gaAction = labelElement.getAttribute('data-action') || '';
+      const gaArea = labelElement.getAttribute('data-area') || '';
+      const gaLabel = readGaLabel(labelElement, gaAction);
       const anchor = labelElement.closest('a[href]');
       const href = anchor?.href || null;
 
-      return findItemFromPayload({ ga_label: gaLabel, ga_action: gaAction, href });
+      return findItemFromPayload({ ga_category: gaCategory, ga_action: gaAction, ga_area: gaArea, ga_label: gaLabel, href });
+    }
+
+    function readGaLabel(element, action) {
+      if (action === 'add_to_wishlist') {
+        const productElement = element.closest?.('[product-name], [data-product-name], [product_name]') || element;
+        const productName =
+          productElement.getAttribute?.('product-name') ||
+          productElement.getAttribute?.('data-product-name') ||
+          productElement.getAttribute?.('product_name') ||
+          '';
+        if (productName.trim()) return productName.trim();
+      }
+
+      return element.getAttribute('data-label') || '';
     }
 
     function focusInPreview(item) {
@@ -1471,11 +1712,11 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
 
       const target = findTarget(doc, item);
       if (!target) return;
-      revealTargetContext(target);
-      revealHiddenContext(target);
-      const highlightTarget = resolveHighlightTarget(doc, target);
+      const contextTarget = revealTargetContext(target, item) || target;
+      revealHiddenContext(contextTarget);
+      const highlightTarget = resolveHighlightTarget(doc, contextTarget);
 
-      highlightTarget.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+      scrollIntoViewVertically(doc, highlightTarget);
       highlightedElement = highlightTarget;
       doc.defaultView.requestAnimationFrame(() => drawHighlightBoxes(doc, [highlightTarget]));
     }
@@ -1489,13 +1730,14 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
     }
 
     function findTarget(doc, item) {
-      if (item.snapshotId) {
-        const direct = doc.querySelector('[data-ga-snapshot-id="' + cssEscape(item.snapshotId) + '"]');
+      const snapshotIds = Array.from(new Set([item.snapshotId, item.highlightSnapshotId].filter(Boolean)));
+      for (const snapshotId of snapshotIds) {
+        const direct = doc.querySelector('[data-ga-snapshot-id="' + cssEscape(snapshotId) + '"]');
         if (direct) {
           return direct.closest('a,button,input,select,textarea,[role="button"],[onclick],[tabindex]') || direct;
         }
 
-        const highlighted = doc.querySelector('[data-ga-highlight-ids~="' + cssEscape(item.snapshotId) + '"]');
+        const highlighted = doc.querySelector('[data-ga-highlight-ids~="' + cssEscape(snapshotId) + '"]');
         if (highlighted) return highlighted;
       }
 
@@ -1510,11 +1752,17 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
         }
       }
 
-      const candidates = Array.from(doc.querySelectorAll('[ga_label]')).filter(
-        (element) => element.getAttribute('ga_label') === item.ga_label,
-      );
+      const candidates = Array.from(doc.querySelectorAll('[data-category], [data-action], [data-area], [data-label]'));
       const actionMatches = candidates.filter(
-        (element) => (element.closest('[ga_action]')?.getAttribute('ga_action') || null) === item.ga_action,
+        (element) => {
+          const action = element.getAttribute('data-action') || '';
+          return (
+            (element.getAttribute('data-category') || '') === (item.ga_category || '') &&
+            action === (item.ga_action || '') &&
+            (element.getAttribute('data-area') || '') === (item.ga_area || '') &&
+            readGaLabel(element, action) === (item.ga_label || '')
+          );
+        },
       );
       const hrefMatches = actionMatches.filter((element) => {
         const anchor = element.closest('a[href]');
@@ -1529,21 +1777,35 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
       return null;
     }
 
-    function revealTargetContext(element) {
-      const slide = element.closest?.('.swiper-slide');
+    function revealTargetContext(element, item = {}) {
+      revealNavigationContext(element);
+      const virtualTarget = applyVirtualPreviewState(element, item);
+      const productTarget = applyMobileLatestProductState(element, item) || virtualTarget;
+
+      const slide = resolveContextSlide(element, item);
       const wrapper = slide?.parentElement;
 
       if (slide && wrapper) {
+        const isFadeSwiper = Boolean(slide.closest?.('.swiper-fade'));
         const offset = slide.offsetLeft || 0;
         rememberElementState(wrapper);
         wrapper.style.transitionDuration = '0ms';
         wrapper.style.transitionProperty = 'none';
-        wrapper.style.transform = 'translate3d(' + -offset + 'px, 0px, 0px)';
+        wrapper.style.transform = isFadeSwiper ? 'translate3d(0px, 0px, 0px)' : 'translate3d(' + -offset + 'px, 0px, 0px)';
 
         wrapper.querySelectorAll('.swiper-slide-active, .swiper-slide-prev, .swiper-slide-next').forEach((candidate) => {
           rememberElementState(candidate);
           candidate.classList.remove('swiper-slide-active', 'swiper-slide-prev', 'swiper-slide-next');
         });
+
+        if (isFadeSwiper) {
+          for (const candidate of Array.from(wrapper.children)) {
+            if (candidate === slide) continue;
+            rememberElementState(candidate);
+            candidate.style.opacity = '0';
+            candidate.style.zIndex = '0';
+          }
+        }
 
         rememberElementState(slide);
         slide.classList.add('swiper-slide-active');
@@ -1551,22 +1813,358 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
         slide.previousElementSibling?.classList.add('swiper-slide-prev');
         if (slide.nextElementSibling) rememberElementState(slide.nextElementSibling);
         slide.nextElementSibling?.classList.add('swiper-slide-next');
+        forceLoadSlideMedia(slide, isFadeSwiper);
       }
 
-      let current = element.parentElement;
-      while (current && current !== element.ownerDocument.body) {
-        const style = element.ownerDocument.defaultView.getComputedStyle(current);
-        const canScrollX = /(auto|scroll)/.test(style.overflowX) && current.scrollWidth > current.clientWidth;
+      return productTarget || element;
+    }
 
-        if (canScrollX) {
-          const currentRect = current.getBoundingClientRect();
-          const elementRect = element.getBoundingClientRect();
-          current.scrollLeft += elementRect.left - currentRect.left - current.clientWidth / 2 + elementRect.width / 2;
-          break;
+    function applyVirtualPreviewState(element, item) {
+      if (item?.virtualState !== 'look_view') return null;
+      const info = findLatestProductInfo(element);
+      const button =
+        info?.querySelector('button[data-action="Latest"][data-area="product_view"], button[data-area="look_view"]') ||
+        (element.matches?.('button') ? element : element.closest?.('button'));
+      if (!button) return null;
+
+      rememberElementState(button);
+      rememberElementAttributes(button, ['data-area']);
+      rememberElementText(button);
+      button.setAttribute('data-area', 'look_view');
+      button.textContent = 'LOOK VIEW';
+      button.style.display = 'inline-block';
+      button.style.visibility = 'visible';
+      button.style.opacity = '1';
+      return button;
+    }
+
+    function applyMobileLatestProductState(element, item) {
+      const meta = getProductPreviewMeta(item);
+      if (!meta) return null;
+
+      const info = findLatestProductInfo(element);
+      const productLink =
+        info?.querySelector('a[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"], a[href*="/item/"]') ||
+        null;
+      const wishlistButton = info?.querySelector('[data-action="add_to_wishlist"]') || null;
+      const sourceProductLink = element.closest?.('[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"]');
+
+      if (info) {
+        rememberElementState(info);
+        info.style.display = 'flex';
+        info.style.visibility = 'visible';
+        info.style.opacity = '1';
+      }
+
+      updateLatestProductLink(productLink, meta);
+      updateLatestProductLink(sourceProductLink, meta);
+      updateLatestProductText(info, meta);
+      updateWishlistButton(wishlistButton, meta);
+
+      if ((item?.virtualState === 'add_to_wishlist' || item?.ga_action === 'add_to_wishlist') && wishlistButton) {
+        return wishlistButton;
+      }
+
+      return null;
+    }
+
+    function findLatestProductInfo(element) {
+      const doc = element.ownerDocument;
+      const section = element.closest?.('.main-new-arrivals') || doc.querySelector('.main-new-arrivals');
+      if (!section) return null;
+
+      return (
+        Array.from(section.querySelectorAll('.arrivals-product-info')).find((candidate) =>
+          candidate.querySelector('[data-action="add_to_wishlist"]'),
+        ) ||
+        section.querySelector('.arrivals-product-info') ||
+        null
+      );
+    }
+
+    function updateLatestProductLink(link, meta) {
+      if (!link) return;
+
+      rememberElementAttributes(link, ['data-label', 'product-sku', 'product-price', 'href']);
+      link.setAttribute('data-label', meta.productName);
+      setAttributeIfValue(link, 'product-sku', meta.productSku);
+      setAttributeIfValue(link, 'product-price', meta.productPrice);
+      setAttributeIfValue(link, 'href', meta.href);
+    }
+
+    function updateLatestProductText(info, meta) {
+      if (!info) return;
+
+      const nameElement = info.querySelector('h3');
+      if (nameElement && meta.productName) {
+        rememberElementText(nameElement);
+        nameElement.textContent = meta.productName;
+      }
+
+      const priceElement = Array.from(info.querySelectorAll('span,p')).find((candidate) =>
+        /^\\$?\\d/.test(normalizePreviewText(candidate.textContent || '')),
+      );
+      const priceText = formatProductPrice(meta.productPrice);
+      if (priceElement && priceText) {
+        rememberElementText(priceElement);
+        priceElement.textContent = priceText;
+      }
+    }
+
+    function updateWishlistButton(button, meta) {
+      if (!button) return;
+
+      rememberElementState(button);
+      rememberElementAttributes(button, [
+        'data-category',
+        'data-action',
+        'product-name',
+        'product-sku',
+        'product-price',
+        'aria-label',
+        'title',
+      ]);
+      button.setAttribute('data-category', 'ecommerce');
+      button.setAttribute('data-action', 'add_to_wishlist');
+      button.setAttribute('product-name', meta.productName);
+      setAttributeIfValue(button, 'product-sku', meta.productSku);
+      setAttributeIfValue(button, 'product-price', meta.productPrice);
+      button.setAttribute('aria-label', 'Add to wishlist ' + meta.productName);
+      button.setAttribute('title', 'Add to wishlist ' + meta.productName);
+      button.style.visibility = 'visible';
+      button.style.opacity = '1';
+    }
+
+    function resolveContextSlide(element, item) {
+      const directSlide = element.closest?.('.swiper-slide');
+      if (directSlide) return directSlide;
+
+      const meta = getProductPreviewMeta(item);
+      if (!meta) return null;
+
+      const doc = element.ownerDocument;
+      const section = element.closest?.('.main-new-arrivals') || doc.querySelector('.main-new-arrivals');
+      return findLatestMainSlide(section, meta);
+    }
+
+    function findLatestMainSlide(section, meta) {
+      if (!section) return null;
+
+      const mainSlides = Array.from(section.querySelectorAll('.arrivals-main-swiper .swiper-slide'));
+      const slides = mainSlides.length ? mainSlides : Array.from(section.querySelectorAll('.swiper-slide'));
+      return (
+        slides.find((slide) => {
+          const link = slide.querySelector('[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"]');
+          const sku = normalizePreviewText(link?.getAttribute('product-sku') || '');
+          const name =
+            productNameFromAlt(slide.querySelector('img[alt]')?.getAttribute('alt') || '') ||
+            normalizePreviewText(link?.getAttribute('data-label') || '');
+          return (
+            (meta.productSku && sku === meta.productSku) ||
+            (meta.productName && name === meta.productName)
+          );
+        }) || null
+      );
+    }
+
+    function forceLoadSlideMedia(slide, isFadeSwiper) {
+      const win = slide.ownerDocument.defaultView;
+      const style = win.getComputedStyle(slide);
+
+      rememberElementState(slide);
+      if (style.display === 'none') slide.style.display = 'block';
+      slide.style.visibility = 'visible';
+      slide.style.opacity = '1';
+      slide.style.zIndex = '10';
+      slide.style.pointerEvents = 'auto';
+      if (isFadeSwiper && !slide.style.transform) {
+        slide.style.transform = 'translate3d(' + -(slide.offsetLeft || 0) + 'px, 0px, 0px)';
+      }
+
+      for (const media of slide.querySelectorAll('picture, source, img, video')) {
+        rememberElementState(media);
+        media.style.visibility = 'visible';
+        media.style.opacity = '1';
+
+        if (media.tagName === 'SOURCE') {
+          const srcset = media.getAttribute('srcset') || media.getAttribute('data-srcset');
+          if (srcset) media.setAttribute('srcset', srcset);
+          continue;
         }
 
+        if (media.tagName === 'IMG') {
+          media.setAttribute('loading', 'eager');
+          media.setAttribute('decoding', 'sync');
+          const src =
+            media.getAttribute('src') ||
+            media.getAttribute('data-src') ||
+            media.getAttribute('data-original') ||
+            media.getAttribute('data-lazy-src');
+          const srcset = media.getAttribute('srcset') || media.getAttribute('data-srcset');
+          if (src) media.setAttribute('src', src);
+          if (srcset) media.setAttribute('srcset', srcset);
+          if (typeof media.decode === 'function') media.decode().catch(() => {});
+          continue;
+        }
+
+        if (media.tagName === 'VIDEO') {
+          media.setAttribute('preload', 'auto');
+          media.load?.();
+        }
+      }
+    }
+
+    function getProductPreviewMeta(item) {
+      const category = item?.ga_category || item?.data_category || '';
+      const action = item?.ga_action || item?.data_action || '';
+      const area = item?.ga_area || item?.data_area || '';
+      const isLatestProduct =
+        category === 'Homepage' &&
+        action === 'Latest' &&
+        (area === 'more_pdp' || area === 'product_view' || area === 'look_view');
+      const isWishlist = action === 'add_to_wishlist' || item?.virtualState === 'add_to_wishlist';
+      if (!isLatestProduct && !isWishlist) return null;
+
+      const productName = normalizePreviewText(item?.ga_label || item?.data_label || '');
+      if (!productName) return null;
+
+      return {
+        productName,
+        productSku: normalizePreviewText(item?.product_sku || item?.productSku || ''),
+        productPrice: normalizePreviewText(item?.product_price || item?.productPrice || ''),
+        productSlug: normalizePreviewText(item?.product_slug || item?.productSlug || ''),
+        href: item?.href || '',
+      };
+    }
+
+    function productNameFromAlt(altText) {
+      const text = normalizePreviewText(altText);
+      if (!text) return '';
+
+      const withoutPrefix = text.replace(/^Model wearing the\\s+/i, '').replace(/[.。]+$/g, '').trim();
+      const descriptor = withoutPrefix.match(
+        /\\s+(Black|Silver|Gray|Grey|Gold|Brown|Red|Blue|Green|Pink|Purple|White|Yellow|Clear|Tortoise|Ivory|Orange|Beige)\\s+(Acetate|Metal|Mixed|Nylon|Titanium|Plastic|Stainless|TR|Wood|Optical)\\b/i,
+      );
+      if (descriptor?.index > 0) return withoutPrefix.slice(0, descriptor.index).trim();
+
+      const framedIndex = withoutPrefix.search(/\\s+framed\\s+/i);
+      if (framedIndex > 0) return withoutPrefix.slice(0, framedIndex).trim();
+
+      return withoutPrefix;
+    }
+
+    function formatProductPrice(price) {
+      const text = normalizePreviewText(price || '');
+      if (!text) return '';
+      return text.startsWith('$') ? text : '$' + text;
+    }
+
+    function setAttributeIfValue(element, name, value) {
+      const text = normalizePreviewText(value || '');
+      if (text) element.setAttribute(name, text);
+    }
+
+    function normalizePreviewText(text) {
+      return String(text || '').replace(/\\s+/g, ' ').trim();
+    }
+
+    function revealNavigationContext(element) {
+      const trackingElement = element.closest?.('[data-category], [data-action], [data-area], [data-label]');
+      if ((trackingElement?.getAttribute('data-category') || '') !== 'Navigation') return;
+
+      const nav = trackingElement.closest('nav');
+      const menu = nav?.closest('.header-navigation-menu');
+      const isMobileNav = nav && String(nav.className || '').includes('Header_mobile-nav');
+
+      if (isMobileNav && menu) {
+        rememberElementState(menu);
+        menu.style.display = 'block';
+        menu.style.position = 'fixed';
+        menu.style.inset = '0';
+        menu.style.width = '100%';
+        menu.style.height = '100vh';
+        menu.style.zIndex = '100000';
+        menu.style.background = '#fff';
+        menu.style.color = '#111';
+        menu.style.padding = '84px 24px 32px';
+        menu.style.overflowY = 'auto';
+        menu.style.overflowX = 'hidden';
+
+        for (const siblingNav of menu.querySelectorAll('nav')) {
+          rememberElementState(siblingNav);
+          siblingNav.style.display = siblingNav === nav ? 'block' : 'none';
+        }
+
+        rememberElementState(nav);
+        nav.style.display = 'block';
+        nav.style.width = '100%';
+        nav.style.height = 'auto';
+        nav.style.color = '#111';
+
+        for (const menuItem of nav.children) {
+          rememberElementState(menuItem);
+          menuItem.style.display = 'flex';
+          menuItem.style.visibility = 'visible';
+          menuItem.style.opacity = '1';
+          menuItem.style.transform = 'none';
+          menuItem.style.height = 'auto';
+          menuItem.style.maxHeight = 'none';
+          menuItem.style.overflow = 'visible';
+        }
+
+        for (const textElement of nav.querySelectorAll('a, button')) {
+          rememberElementState(textElement);
+          textElement.style.display = 'inline-block';
+          textElement.style.color = '#111';
+          textElement.style.visibility = 'visible';
+          textElement.style.opacity = '1';
+          textElement.style.transform = 'none';
+        }
+      } else if (nav) {
+        for (const submenu of nav.querySelectorAll('div')) {
+          if (!submenu.querySelector('[data-category="Navigation"]')) continue;
+          const style = element.ownerDocument.defaultView.getComputedStyle(submenu);
+          const className = String(submenu.className || '');
+          const looksLikeSubmenu = style.position === 'absolute' || className.includes('overflow-hidden') || submenu.style.height === '0px' || submenu.style.height === '0';
+          if (!looksLikeSubmenu) continue;
+
+          rememberElementState(submenu);
+          submenu.style.height = Math.max(submenu.scrollHeight, 1) + 'px';
+          submenu.style.maxHeight = 'none';
+          submenu.style.overflow = 'visible';
+          submenu.style.visibility = 'visible';
+          submenu.style.opacity = '1';
+        }
+      }
+    }
+
+    function scrollIntoViewVertically(doc, element) {
+      const scrollState = captureHorizontalScrollState(doc, element);
+      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      restoreHorizontalScrollState(doc, scrollState);
+    }
+
+    function captureHorizontalScrollState(doc, element) {
+      const win = doc.defaultView;
+      const elements = new Set([doc.scrollingElement, doc.documentElement, doc.body].filter(Boolean));
+      let current = element;
+
+      while (current && current !== doc.body && current !== doc.documentElement) {
+        elements.add(current);
         current = current.parentElement;
       }
+
+      return {
+        windowX: win.scrollX,
+        elements: Array.from(elements).map((target) => ({ target, scrollLeft: target.scrollLeft })),
+      };
+    }
+
+    function restoreHorizontalScrollState(doc, state) {
+      for (const item of state.elements) {
+        if (item.target?.isConnected) item.target.scrollLeft = item.scrollLeft;
+      }
+      doc.defaultView.scrollTo(state.windowX, doc.defaultView.scrollY);
     }
 
     function revealHiddenContext(element) {
@@ -1712,6 +2310,32 @@ function renderStaticReviewShell({ target, pageMeta, contentHtml, elements }) {
       });
     }
 
+    function rememberElementAttributes(element, attributes) {
+      if (!element) return;
+      const values = attributes.map((name) => ({
+        name,
+        value: element.getAttribute?.(name),
+      }));
+
+      revealRestorers.push(() => {
+        if (!element.isConnected) return;
+        for (const item of values) {
+          if (item.value === null || item.value === undefined) element.removeAttribute?.(item.name);
+          else element.setAttribute?.(item.name, item.value);
+        }
+      });
+    }
+
+    function rememberElementText(element) {
+      if (!element) return;
+      const text = element.textContent;
+
+      revealRestorers.push(() => {
+        if (!element.isConnected) return;
+        element.textContent = text;
+      });
+    }
+
     function resolveHighlightTarget(doc, element) {
       if (isElementVisible(element)) return element;
 
@@ -1812,41 +2436,46 @@ async function waitForVisualContent(page) {
 }
 
 async function collectGaElements(page, pageId) {
-  return page.evaluate((snapshotPageId) => {
-    const contentRoot = findContentRoot();
-    const rawElements = Array.from(document.querySelectorAll('[ga_label]'));
+  return page.evaluate(({ snapshotPageId, trackingSelector }) => {
+    const isMobileTarget = /mobile|mo/i.test(snapshotPageId);
+    const rawElements = Array.from(document.querySelectorAll(trackingSelector));
     const elements = [];
     const domElements = [];
     const excluded = [];
     const periodKeyCounts = new Map();
+    const currentMobileWishlistProductName = getCurrentMobileWishlistProductName();
 
-    for (const [rawIndex, labelElement] of rawElements.entries()) {
-      const actionElement = labelElement.closest('[ga_action]');
+    for (const [rawIndex, attributeElement] of rawElements.entries()) {
       const clickableElement =
-        labelElement.closest('a,button,input,select,textarea,[role="button"],[onclick],[tabindex]') ||
-        labelElement;
-      const measurementElement = getMeasurementElement(labelElement, clickableElement);
+        attributeElement.closest('a,button,input,select,textarea,[role="button"],[onclick],[tabindex]') ||
+        attributeElement;
+      const measurementElement = getMeasurementElement(attributeElement, clickableElement);
       const snapshotId = `${snapshotPageId}-${String(rawIndex + 1).padStart(4, '0')}`;
-      const domReasons = getDomExclusionReasons(labelElement, clickableElement, contentRoot);
-      const screenReasons = [...domReasons];
-      if (!isVisible(labelElement) || !isVisible(clickableElement)) screenReasons.push('hidden');
+      const screenReasons = [];
+      if (!isVisible(attributeElement) || !isVisible(clickableElement)) screenReasons.push('hidden');
       if (!intersectsCapturedPage(clickableElement)) screenReasons.push('outside-screenshot');
-      const labelRect = rectToObject(labelElement.getBoundingClientRect());
+      const labelRect = rectToObject(attributeElement.getBoundingClientRect());
       const clickableRect = rectToObject(measurementElement.getBoundingClientRect());
-      const visible = isVisible(labelElement) && isVisible(clickableElement);
+      const visible = isVisible(attributeElement) && isVisible(clickableElement);
       const inViewport = intersectsViewport(clickableElement);
-      const gaAction = actionElement?.getAttribute('ga_action') || null;
-      const gaLabel = labelElement.getAttribute('ga_label') || '';
-      const href = getHref(clickableElement);
-      const actionSelector = actionElement ? cssPath(actionElement) : null;
-      const labelSelector = cssPath(labelElement);
+      const gaCategory = attributeElement.getAttribute('data-category') || '';
+      const gaAction = attributeElement.getAttribute('data-action') || '';
+      const gaArea = attributeElement.getAttribute('data-area') || '';
+      const latestProductMeta = getLatestProductMeta(attributeElement, clickableElement, { gaCategory, gaAction, gaArea });
+      const gaLabel = getTrackingLabel(attributeElement, clickableElement, { gaCategory, gaAction, gaArea, latestProductMeta });
+      const href = getTrackingHref(clickableElement, { gaCategory, gaAction, gaArea, latestProductMeta });
+      const productSku = latestProductMeta?.productSku || getAttributeFromElementSet('product-sku', attributeElement, clickableElement);
+      const productPrice = latestProductMeta?.productPrice || getAttributeFromElementSet('product-price', attributeElement, clickableElement);
+      const productSlug = latestProductMeta?.productSlug || '';
+      const actionSelector = cssPath(attributeElement);
+      const labelSelector = cssPath(attributeElement);
       const clickableSelector = cssPath(clickableElement);
-      const periodBaseKey = `${snapshotPageId}:${hashString([gaAction, gaLabel, href].join('|'))}`;
+      const periodBaseKey = `${snapshotPageId}:${hashString([gaCategory, gaAction, gaArea, gaLabel, href].join('|'))}`;
       const periodOrdinal = (periodKeyCounts.get(periodBaseKey) || 0) + 1;
       periodKeyCounts.set(periodBaseKey, periodOrdinal);
       const periodKey = `${periodBaseKey}:${periodOrdinal}`;
 
-      labelElement.setAttribute('data-ga-snapshot-id', snapshotId);
+      attributeElement.setAttribute('data-ga-snapshot-id', snapshotId);
       appendTokenAttribute(measurementElement, 'data-ga-highlight-ids', snapshotId);
       appendTokenAttribute(clickableElement, 'data-ga-highlight-ids', snapshotId);
 
@@ -1854,13 +2483,22 @@ async function collectGaElements(page, pageId) {
         snapshotId,
         highlightSnapshotId: snapshotId,
         periodKey,
-        stableKey: `${snapshotPageId}:${hashString([gaAction, gaLabel, href, actionSelector].join('|'))}`,
+        stableKey: `${snapshotPageId}:${hashString([gaCategory, gaAction, gaArea, gaLabel, href, actionSelector].join('|'))}`,
         sourceIndex: rawIndex + 1,
+        ga_category: gaCategory,
         ga_action: gaAction,
+        ga_area: gaArea,
         ga_label: gaLabel,
-        text: getMeaningfulText(clickableElement, labelElement),
+        data_category: gaCategory,
+        data_action: gaAction,
+        data_area: gaArea,
+        data_label: gaLabel,
+        text: getMeaningfulText(clickableElement, attributeElement),
         href,
-        labelTag: labelElement.tagName.toLowerCase(),
+        product_sku: productSku,
+        product_price: productPrice,
+        product_slug: productSlug,
+        labelTag: attributeElement.tagName.toLowerCase(),
         clickableTag: clickableElement.tagName.toLowerCase(),
         selector: labelSelector,
         actionSelector,
@@ -1870,18 +2508,304 @@ async function collectGaElements(page, pageId) {
         visible,
         inViewport,
         status: visible ? (inViewport ? 'visible' : 'offscreen') : 'hidden',
-        domHash: hashString(labelElement.outerHTML),
+        domHash: hashString(attributeElement.outerHTML),
       };
 
-      if (!domReasons.length) {
-        domElements.push(item);
+      const targetSkipReason = getTargetSkipReason(attributeElement, clickableElement, item);
+      if (targetSkipReason) {
+        excluded.push({ ...item, excludedReasons: [targetSkipReason, ...screenReasons] });
+        continue;
       }
+
+      domElements.push(item);
 
       if (screenReasons.length) {
         excluded.push({ ...item, excludedReasons: screenReasons });
       } else {
         elements.push(item);
       }
+
+      const derivedItems = getDerivedItems(item);
+      for (const derivedItem of derivedItems) {
+        domElements.push(derivedItem);
+        if (screenReasons.length) {
+          excluded.push({ ...derivedItem, excludedReasons: screenReasons });
+        } else {
+          elements.push(derivedItem);
+        }
+      }
+    }
+
+    function getDerivedItems(item) {
+      const derivedItems = [];
+
+      if (item.ga_category === 'Homepage' && item.ga_action === 'Latest' && item.ga_area === 'product_view') {
+        derivedItems.push(
+          makeDerivedItem(item, {
+            ga_area: 'look_view',
+            ga_label: item.ga_label,
+            text: 'LOOK VIEW',
+            virtualState: 'look_view',
+          }),
+        );
+      }
+
+      if (
+        isMobileTarget &&
+        item.ga_category === 'Homepage' &&
+        item.ga_action === 'Latest' &&
+        item.ga_area === 'more_pdp' &&
+        item.ga_label &&
+        item.ga_label !== currentMobileWishlistProductName
+      ) {
+        derivedItems.push(
+          makeDerivedItem(item, {
+            ga_category: 'ecommerce',
+            ga_action: 'add_to_wishlist',
+            ga_area: '',
+            href: null,
+            text: 'ADD TO WISHLIST',
+            virtualState: 'add_to_wishlist',
+            snapshotSuffix: 'wishlist',
+          }),
+        );
+      }
+
+      return derivedItems;
+    }
+
+    function makeDerivedItem(item, overrides) {
+      const gaCategory = overrides.ga_category ?? item.ga_category;
+      const gaAction = overrides.ga_action ?? item.ga_action;
+      const gaArea = overrides.ga_area ?? item.ga_area;
+      const gaLabel = overrides.ga_label ?? item.ga_label;
+      const href = Object.hasOwn(overrides, 'href') ? overrides.href : item.href;
+      const snapshotSuffix = overrides.snapshotSuffix || gaArea || gaAction || 'derived';
+      const periodBaseKey = `${snapshotPageId}:${hashString([gaCategory, gaAction, gaArea, gaLabel, href].join('|'))}`;
+      const periodOrdinal = (periodKeyCounts.get(periodBaseKey) || 0) + 1;
+      periodKeyCounts.set(periodBaseKey, periodOrdinal);
+      const snapshotId = `${item.snapshotId}-${snapshotSuffix}`;
+
+      return {
+        ...item,
+        snapshotId,
+        highlightSnapshotId: item.snapshotId,
+        periodKey: `${periodBaseKey}:${periodOrdinal}`,
+        stableKey: `${snapshotPageId}:${hashString([gaCategory, gaAction, gaArea, gaLabel, href, item.actionSelector, overrides.virtualState || 'derived'].join('|'))}`,
+        ga_category: gaCategory,
+        ga_action: gaAction,
+        ga_area: gaArea,
+        ga_label: gaLabel,
+        data_category: gaCategory,
+        data_action: gaAction,
+        data_area: gaArea,
+        data_label: gaLabel,
+        href,
+        text: overrides.text ?? item.text,
+        virtualState: overrides.virtualState || '',
+        domHash: hashString([item.domHash, gaCategory, gaAction, gaArea, gaLabel, overrides.virtualState || 'derived'].join('|')),
+      };
+    }
+
+    function getTargetSkipReason(attributeElement, clickableElement, item) {
+      if (item.ga_category === 'Navigation') {
+        if (isMobileTarget) {
+          return isCurrentMobileNavigation(attributeElement) ? '' : 'inactive-navigation-variant';
+        }
+
+        return isCurrentDesktopNavigation(attributeElement) ? '' : 'inactive-navigation-variant';
+      }
+
+      if (isResponsiveHiddenForTarget(attributeElement) || isResponsiveHiddenForTarget(clickableElement)) {
+        return 'inactive-responsive-variant';
+      }
+
+      return '';
+    }
+
+    function isCurrentDesktopNavigation(element) {
+      const nav = element.closest?.('nav');
+      if (!nav) return false;
+      if (nav.getAttribute('data-ga-current-nav') === 'pc') return true;
+      return isVisible(nav);
+    }
+
+    function isCurrentMobileNavigation(element) {
+      const nav = element.closest?.('nav');
+      if (!nav) return false;
+      if (nav.getAttribute('data-ga-current-nav') === 'mobile') return true;
+      return getClassName(nav).includes('Header_mobile-nav');
+    }
+
+    function isResponsiveHiddenForTarget(element) {
+      let current = element;
+
+      while (current && current !== document.body && current !== document.documentElement) {
+        const className = getClassName(current);
+        const style = window.getComputedStyle(current);
+        const hidden = current.hasAttribute?.('hidden') || style.display === 'none' || style.visibility === 'hidden';
+
+        if (hidden) {
+          if (isMobileTarget && (hasAnyClassToken(className, ['desktop:block', 'desktop:flex', 'desktop:grid', 'desktop:inline', 'desktop:inline-block', 'desktop:table', 'desktop:contents', 'desktop:!block', 'desktop:!flex', 'desktop:!grid']) || hasAnyClassToken(className, ['mobile:hidden']))) {
+            return true;
+          }
+
+          if (!isMobileTarget && (hasAnyClassToken(className, ['mobile:block', 'mobile:flex', 'mobile:grid', 'mobile:inline', 'mobile:inline-block', 'mobile:table', 'mobile:contents', 'mobile:!block', 'mobile:!flex', 'mobile:!grid']) || hasAnyClassToken(className, ['desktop:hidden']))) {
+            return true;
+          }
+        }
+
+        current = current.parentElement;
+      }
+
+      return false;
+    }
+
+    function getClassName(element) {
+      return typeof element.className === 'string' ? element.className : String(element.getAttribute?.('class') || '');
+    }
+
+    function hasAnyClassToken(className, tokens) {
+      return tokens.some((token) => className.split(/\s+/).includes(token));
+    }
+
+    function getCurrentMobileWishlistProductName() {
+      const wishlist = document.querySelector('[data-action="add_to_wishlist"][product-name]');
+      return normalizeText(wishlist?.getAttribute('product-name') || '');
+    }
+
+    function getTrackingHref(clickableElement, { gaCategory, gaAction, gaArea, latestProductMeta }) {
+      if (
+        isMobileTarget &&
+        gaCategory === 'Homepage' &&
+        gaAction === 'Latest' &&
+        gaArea === 'more_pdp' &&
+        latestProductMeta?.href
+      ) {
+        return latestProductMeta.href;
+      }
+
+      return getHref(clickableElement);
+    }
+
+    function getAttributeFromElementSet(attributeName, ...elements) {
+      for (const element of elements) {
+        const value = normalizeText(element?.getAttribute?.(attributeName) || '');
+        if (value) return value;
+      }
+
+      return '';
+    }
+
+    function getLatestProductMeta(labelElement, clickableElement, { gaCategory, gaAction, gaArea }) {
+      if (
+        !isMobileTarget ||
+        gaCategory !== 'Homepage' ||
+        gaAction !== 'Latest' ||
+        gaArea !== 'more_pdp'
+      ) {
+        return null;
+      }
+
+      const slide = labelElement.closest?.('.swiper-slide') || clickableElement.closest?.('.swiper-slide');
+      const wrapper = slide?.parentElement;
+      const slideIndex = slide && wrapper ? Array.from(wrapper.children).indexOf(slide) : -1;
+      const thumbnail = findLatestThumbnailByIndex(slideIndex);
+      const altText =
+        slide?.querySelector('img[alt]')?.getAttribute('alt') ||
+        thumbnail?.closest?.('.swiper-slide')?.querySelector('img[alt]')?.getAttribute('alt') ||
+        labelElement.querySelector?.('img[alt]')?.getAttribute('alt') ||
+        clickableElement.querySelector?.('img[alt]')?.getAttribute('alt') ||
+        '';
+      const productName = extractProductNameFromAlt(altText);
+      const productSku =
+        thumbnail?.getAttribute('product-sku') ||
+        labelElement.getAttribute('product-sku') ||
+        clickableElement.getAttribute('product-sku') ||
+        '';
+      const productPrice =
+        thumbnail?.getAttribute('product-price') ||
+        labelElement.getAttribute('product-price') ||
+        clickableElement.getAttribute('product-price') ||
+        '';
+      const productSlug = thumbnail?.getAttribute('data-label') || '';
+      const href = productSku && productSlug ? new URL(`/us/en/item/${productSku}/${productSlug}`, location.href).href : '';
+
+      return { productName, productSku, productPrice, productSlug, href };
+    }
+
+    function findLatestThumbnailByIndex(index) {
+      if (index < 0) return null;
+      const thumbnails = Array.from(document.querySelectorAll('[data-category="Homepage"][data-action="Latest"][data-area="thumbnail"]'));
+      return thumbnails.find((thumbnail) => {
+        const slide = thumbnail.closest('.swiper-slide');
+        const wrapper = slide?.parentElement;
+        return slide && wrapper && Array.from(wrapper.children).indexOf(slide) === index;
+      }) || null;
+    }
+
+    function getTrackingLabel(labelElement, clickableElement, { gaCategory, gaAction, gaArea, latestProductMeta }) {
+      const productName = getProductNameAttribute(labelElement, clickableElement);
+      if (gaAction === 'add_to_wishlist' && productName) return productName;
+
+      if (
+        isMobileTarget &&
+        gaCategory === 'Homepage' &&
+        gaAction === 'Latest' &&
+        gaArea === 'more_pdp'
+      ) {
+        const latestProductName = latestProductMeta?.productName || getLatestProductName(labelElement, clickableElement);
+        if (latestProductName) return latestProductName;
+      }
+
+      return labelElement.getAttribute('data-label') || '';
+    }
+
+    function getLatestProductName(labelElement, clickableElement) {
+      const slide = labelElement.closest?.('.swiper-slide') || clickableElement.closest?.('.swiper-slide');
+      const altText =
+        slide?.querySelector('img[alt]')?.getAttribute('alt') ||
+        labelElement.querySelector?.('img[alt]')?.getAttribute('alt') ||
+        clickableElement.querySelector?.('img[alt]')?.getAttribute('alt') ||
+        '';
+      return extractProductNameFromAlt(altText);
+    }
+
+    function extractProductNameFromAlt(altText) {
+      const text = normalizeText(altText);
+      if (!text) return '';
+
+      const withoutPrefix = text.replace(/^Model wearing the\s+/i, '').replace(/[.。]+$/g, '').trim();
+      const descriptor = withoutPrefix.match(
+        /\s+(Black|Silver|Gray|Grey|Gold|Brown|Red|Blue|Green|Pink|Purple|White|Yellow|Clear|Tortoise|Ivory|Orange|Beige)\s+(Acetate|Metal|Mixed|Nylon|Titanium|Plastic|Stainless|TR|Wood|Optical)\b/i,
+      );
+      if (descriptor?.index > 0) return withoutPrefix.slice(0, descriptor.index).trim();
+
+      const framedIndex = withoutPrefix.search(/\s+framed\s+/i);
+      if (framedIndex > 0) return withoutPrefix.slice(0, framedIndex).trim();
+
+      return withoutPrefix;
+    }
+
+    function getProductNameAttribute(labelElement, clickableElement) {
+      const candidates = [
+        labelElement,
+        clickableElement,
+        labelElement.closest?.('[product-name], [data-product-name], [product_name]'),
+        clickableElement.closest?.('[product-name], [data-product-name], [product_name]'),
+      ].filter(Boolean);
+
+      for (const candidate of candidates) {
+        const value =
+          candidate.getAttribute?.('product-name') ||
+          candidate.getAttribute?.('data-product-name') ||
+          candidate.getAttribute?.('product_name') ||
+          '';
+        const normalized = normalizeText(value);
+        if (normalized) return normalized;
+      }
+
+      return '';
     }
 
     const sortedElements = sortItemsAndReindex(elements);
@@ -1896,6 +2820,18 @@ async function collectGaElements(page, pageId) {
 
     return {
       counts: {
+        rawAttributeElements: rawElements.length,
+        contentAttributeElements: sortedElements.length,
+        contentDomAttributeElements: sortedDomElements.length,
+        excludedAttributeElements: excluded.length,
+        missingDataCategory: sortedElements.filter((item) => !item.ga_category).length,
+        missingDomDataCategory: sortedDomElements.filter((item) => !item.ga_category).length,
+        missingDataAction: sortedElements.filter((item) => !item.ga_action).length,
+        missingDomDataAction: sortedDomElements.filter((item) => !item.ga_action).length,
+        missingDataArea: sortedElements.filter((item) => !item.ga_area).length,
+        missingDomDataArea: sortedDomElements.filter((item) => !item.ga_area).length,
+        missingDataLabel: sortedElements.filter((item) => !item.ga_label).length,
+        missingDomDataLabel: sortedDomElements.filter((item) => !item.ga_label).length,
         rawGaLabelElements: rawElements.length,
         contentGaLabelElements: sortedElements.length,
         contentDomGaLabelElements: sortedDomElements.length,
@@ -1908,19 +2844,6 @@ async function collectGaElements(page, pageId) {
       domElements: sortedDomElements,
       excludedSamples: excluded.slice(0, 20),
     };
-
-    function findContentRoot() {
-      return (
-        document.querySelector('main') ||
-        document.querySelector('#content') ||
-        document.querySelector('#contents') ||
-        document.querySelector('.content') ||
-        document.querySelector('.contents') ||
-        document.querySelector('#container') ||
-        document.querySelector('.container') ||
-        document.body
-      );
-    }
 
     function sortItemsAndReindex(items) {
       return items
@@ -1945,80 +2868,6 @@ async function collectGaElements(page, pageId) {
     function normalizeSortCoordinate(value) {
       if (typeof value !== 'number' || Number.isNaN(value)) return Number.MAX_SAFE_INTEGER;
       return Math.round(value);
-    }
-
-    function getDomExclusionReasons(element, clickableElement, root) {
-      const reasons = [];
-      if (root && root !== document.body && !root.contains(element)) reasons.push('outside-content-root');
-      if (isInsideShell(element)) reasons.push('gnb-header-footer');
-      if (isInsidePopup(element)) reasons.push('popup');
-      if (isFixedOverlay(element)) reasons.push('floating-overlay');
-      return reasons;
-    }
-
-    function isInsideShell(element) {
-      return Boolean(
-        element.closest(
-          [
-            'header',
-            'footer',
-            'nav',
-            '[role="navigation"]',
-            '[role="banner"]',
-            '[role="contentinfo"]',
-            '#gnb',
-            '.gnb',
-            '[id*="gnb" i]',
-            '[class*="gnb" i]',
-            '#footer',
-            '.footer',
-            '[id*="footer" i]',
-            '[class*="footer" i]',
-          ].join(','),
-        ),
-      );
-    }
-
-    function isInsidePopup(element) {
-      return Boolean(
-        element.closest(
-          [
-            'dialog',
-            '[role="dialog"]',
-            '[aria-modal="true"]',
-            '[class*="popup" i]',
-            '[id*="popup" i]',
-            '[class*="modal" i]',
-            '[id*="modal" i]',
-            '[class*="layer-pop" i]',
-            '[class*="layer_popup" i]',
-          ].join(','),
-        ),
-      );
-    }
-
-    function isFixedOverlay(element) {
-      const fixedAncestor = element.closest('*');
-      let current = fixedAncestor;
-
-      while (current && current !== document.body && current !== document.documentElement) {
-        const style = window.getComputedStyle(current);
-        const rect = current.getBoundingClientRect();
-        const zIndex = Number.parseInt(style.zIndex || '0', 10);
-
-        if (
-          (style.position === 'fixed' || style.position === 'sticky') &&
-          zIndex >= 10 &&
-          rect.width >= window.innerWidth * 0.6 &&
-          rect.height >= 40
-        ) {
-          return true;
-        }
-
-        current = current.parentElement;
-      }
-
-      return false;
     }
 
     function isVisible(element) {
@@ -2222,7 +3071,7 @@ async function collectGaElements(page, pageId) {
     function round(value) {
       return Math.round(value * 100) / 100;
     }
-  }, pageId);
+  }, { snapshotPageId: pageId, trackingSelector: TRACKING_ATTRIBUTE_SELECTOR });
 }
 
 function renderReport(snapshot) {
@@ -2231,7 +3080,9 @@ function renderReport(snapshot) {
       (item) => `
         <tr data-index="${item.index}">
           <td>${item.index}</td>
+          <td><code>${escapeHtml(item.ga_category || '(missing)')}</code></td>
           <td><code>${escapeHtml(item.ga_action || '(missing)')}</code></td>
+          <td><code>${escapeHtml(item.ga_area || '')}</code></td>
           <td><code>${escapeHtml(item.ga_label)}</code></td>
           <td>${escapeHtml(item.text || '')}</td>
           <td>${escapeHtml(item.clickableTag)}</td>
@@ -2248,7 +3099,11 @@ function renderReport(snapshot) {
           width,
           1,
         )}px;height:${Math.max(height, 1)}px;" title="${escapeHtml(item.index)}. ${escapeHtml(
+          item.ga_category || '(missing)',
+        )} / ${escapeHtml(
           item.ga_action || '(missing)',
+        )} / ${escapeHtml(
+          item.ga_area || '(missing)',
         )} / ${escapeHtml(item.ga_label)}">
           <span>${item.index}</span>
         </button>`;
@@ -2442,11 +3297,11 @@ function renderReport(snapshot) {
       </div>
     </div>
     <div class="meta">
-      <strong>${snapshot.counts.contentGaLabelElements}</strong>
-      <span>visible labels</span>
-      <strong>${snapshot.counts.contentDomGaLabelElements}</strong>
-      <span>DOM labels</span>
-      <span>${snapshot.counts.missingGaAction} missing action</span>
+      <strong>${snapshot.counts.contentAttributeElements || snapshot.counts.contentGaLabelElements}</strong>
+      <span>visible attributes</span>
+      <strong>${snapshot.counts.contentDomAttributeElements || snapshot.counts.contentDomGaLabelElements}</strong>
+      <span>DOM attributes</span>
+      <span>${snapshot.counts.missingDataAction || snapshot.counts.missingGaAction || 0} missing action</span>
       <a href="page-static.html">static HTML</a>
       <a href="page-live.html">live HTML</a>
       <a href="page-overlay.html">HTML overlay</a>
@@ -2471,8 +3326,10 @@ function renderReport(snapshot) {
           <thead>
             <tr>
               <th>#</th>
-              <th>ga_action</th>
-              <th>ga_label</th>
+              <th>data-category</th>
+              <th>data-action</th>
+              <th>data-area</th>
+              <th>data-label</th>
               <th>Text</th>
               <th>Tag</th>
               <th>Href</th>
@@ -2516,9 +3373,9 @@ function renderIndex(runId, targetSummaries) {
           <strong>${escapeHtml(target.id)}</strong>
           <span>${escapeHtml(target.title || '')}</span>
           <dl>
-            <div><dt>visible labels</dt><dd>${target.counts.contentGaLabelElements}</dd></div>
-            <div><dt>DOM labels</dt><dd>${target.counts.contentDomGaLabelElements}</dd></div>
-            <div><dt>missing action</dt><dd>${target.counts.missingGaAction}</dd></div>
+            <div><dt>visible attrs</dt><dd>${target.counts.contentAttributeElements || target.counts.contentGaLabelElements || 0}</dd></div>
+            <div><dt>DOM attrs</dt><dd>${target.counts.contentDomAttributeElements || target.counts.contentDomGaLabelElements || 0}</dd></div>
+            <div><dt>missing action</dt><dd>${target.counts.missingDataAction || target.counts.missingGaAction || 0}</dd></div>
           </dl>
           <div class="links">
             <a href="./${escapeHtml(target.id)}/page-static.html">review</a>
@@ -2701,19 +3558,34 @@ async function rebuildSnapshotCatalog(root) {
     for (const target of runTargets) {
       const targetDir = path.join(item.runDir, target.id);
       const snapshot = await readJsonFile(path.join(targetDir, 'ga-elements.json'));
+      const requestedUrl = target.url || snapshot?.requestedUrl || '';
+      const finalUrl = target.finalUrl || snapshot?.finalUrl || '';
+      if (!isConfiguredTargetUrl(requestedUrl) && !isConfiguredTargetUrl(finalUrl)) continue;
+
       const domElements = (await readJsonFile(path.join(targetDir, 'ga-dom-elements.json'))) || [];
       const page = snapshot?.page || target.page || {};
       const compactElements = Array.isArray(domElements)
         ? domElements.map((element) => ({
-            periodKey: element.periodKey || makePeriodKey(target.id, element),
-            stableKey: element.stableKey || null,
-            snapshotId: element.snapshotId || null,
-            ga_action: element.ga_action || null,
-            ga_label: element.ga_label || '',
-            ga4MetricKey: makeGa4MetricKey(element.ga_action || '(missing)', element.ga_label || ''),
-            href: element.href || null,
-            index: element.index || null,
-            sourceIndex: element.sourceIndex || null,
+          periodKey: element.periodKey || makePeriodKey(target.id, element),
+          stableKey: element.stableKey || null,
+          snapshotId: element.snapshotId || null,
+          highlightSnapshotId: element.highlightSnapshotId || element.snapshotId || null,
+          virtualState: element.virtualState || '',
+          ga_category: element.ga_category || element.data_category || null,
+          ga_action: element.ga_action || null,
+          ga_area: element.ga_area || element.data_area || null,
+          ga_label: element.ga_label || '',
+          data_category: element.data_category || element.ga_category || null,
+          data_action: element.data_action || element.ga_action || null,
+          data_area: element.data_area || element.ga_area || null,
+          data_label: element.data_label || element.ga_label || '',
+          product_sku: element.product_sku || '',
+          product_price: element.product_price || '',
+          product_slug: element.product_slug || '',
+          ga4MetricKey: makeGa4MetricKey(element.ga_action || '(missing)', element.ga_label || ''),
+          href: element.href || null,
+          index: element.index || null,
+          sourceIndex: element.sourceIndex || null,
           }))
         : [];
       const relativeTargetDir = `${encodeURIComponent(item.runId)}/${encodeURIComponent(target.id)}`;
@@ -2728,8 +3600,8 @@ async function rebuildSnapshotCatalog(root) {
         id: target.id,
         label: target.label || snapshot?.label || target.id,
         title: target.title || snapshot?.title || '',
-        url: target.url || snapshot?.requestedUrl || target.finalUrl || '',
-        finalUrl: target.finalUrl || snapshot?.finalUrl || '',
+        url: requestedUrl || finalUrl,
+        finalUrl,
         loadError: target.loadError || null,
         page,
         counts: target.counts || snapshot?.counts || {},
@@ -2756,8 +3628,8 @@ async function rebuildSnapshotCatalog(root) {
     generatedAt: new Date().toISOString(),
     ga4: {
       ...GA4_CONFIG,
-      mode: 'runtime-api',
-      status: 'runtime-api',
+      mode: GA4_METRICS_ENABLED ? 'runtime-api' : 'disabled',
+      status: GA4_METRICS_ENABLED ? 'runtime-api' : 'disabled',
     },
     runs,
   };
@@ -3077,6 +3949,7 @@ function renderSnapshotCatalog() {
     }
 
     .workspace.mobile .preview {
+      justify-content: center;
       background: #e8edf5;
       box-shadow: 0 8px 28px rgba(20, 31, 48, 0.12);
     }
@@ -3106,6 +3979,7 @@ function renderSnapshotCatalog() {
     }
 
     iframe {
+      flex: 0 0 auto;
       display: block;
       width: 100%;
       height: 100%;
@@ -3181,7 +4055,7 @@ function renderSnapshotCatalog() {
 
     table {
       width: 100%;
-      min-width: 820px;
+      min-width: 760px;
       border-collapse: collapse;
       font-size: 12px;
       table-layout: fixed;
@@ -3417,44 +4291,38 @@ function renderSnapshotCatalog() {
         <div class="help-dialog-body">
           <section class="help-section">
             <h3>이 대시보드의 목적</h3>
-            <p>T world Shop 메인페이지는 노출 요소가 자주 바뀌고, 각 클릭 영역이 어떤 <strong>ga_action</strong>, <strong>ga_label</strong> 값을 가지는지 한눈에 파악하기 어려워 분석에 시간이 걸렸습니다. 이 대시보드는 그 불편을 줄이기 위해 날짜별 메인페이지 화면과 GA 클릭 어트리뷰트를 함께 저장하고 비교할 수 있도록 만든 화면입니다.</p>
-            <p>매일 오전 10시 KST에 봇이 T world Shop PC/MO 메인페이지에 접속해서 콘텐츠 HTML을 저장합니다. 팝업은 닫고, GNB와 푸터를 제외한 콘텐츠 영역에서 <strong>ga_action</strong>, <strong>ga_label</strong> 어트리뷰트를 가진 클릭 요소를 수집합니다.</p>
-            <p>왼쪽 화면은 매일 오전 10시에 봇이 사이트에 직접 들어가 캡처한 HTML 화면이고, 오른쪽 표는 선택한 기간 동안 발견된 GA 요소와 GA4 클릭 데이터를 함께 보여줍니다.</p>
+            <p>Gentle Monster 메인페이지는 노출 요소가 자주 바뀌고, 각 클릭 영역이 어떤 <strong>data-category</strong>, <strong>data-action</strong>, <strong>data-area</strong>, <strong>data-label</strong> 값을 가지는지 한눈에 파악하기 어렵습니다. 이 대시보드는 날짜별 메인페이지 화면과 클릭 어트리뷰트를 함께 저장하고 비교할 수 있도록 만든 화면입니다.</p>
+            <p>매일 오전 10시 KST에 봇이 Gentle Monster PC/MO 메인페이지에 접속해서 콘텐츠 HTML을 저장합니다. 쿠키 동의와 국가 선택 팝업은 제거하고, 메인 콘텐츠뿐 아니라 헤더/푸터/네비게이션을 포함한 전체 DOM에서 네 어트리뷰트 중 하나라도 가진 요소를 수집합니다.</p>
+            <p>왼쪽 화면은 봇이 사이트에 직접 들어가 캡처한 HTML 화면이고, 오른쪽 표는 선택한 기간 동안 발견된 어트리뷰트 요소를 보여줍니다. GA4 데이터 조회는 이후 단계에서 연결합니다.</p>
           </section>
           <section class="help-section">
             <h3>페이지와 기간 선택</h3>
             <ul>
-              <li><strong>페이지</strong>: T world Shop Mobile Main과 PC Main을 선택합니다.</li>
+              <li><strong>페이지</strong>: Gentle Monster Mobile Main과 PC Main을 선택합니다.</li>
               <li><strong>시작일/종료일</strong>: 선택한 기간에 존재했던 요소를 한눈에 봅니다.</li>
               <li>기본 왼쪽 화면은 선택 기간 안에서 가장 최신 캡처본입니다.</li>
               <li>표에서 최신 캡처본에 없는 과거 요소를 클릭하면, 그 요소가 존재하던 기간 안의 가장 최신 캡처본으로 왼쪽 화면이 바뀝니다.</li>
             </ul>
           </section>
           <section class="help-section">
-            <h3>GA4 데이터 기준</h3>
-            <ul>
-              <li>이벤트명은 <strong>click</strong>입니다.</li>
-              <li>PC는 <strong>event_category = TWD_main</strong> 기준입니다.</li>
-              <li>MO는 <strong>event_category = MTWD_main</strong>과 <strong>hostName = m.shop.tworld.co.kr</strong> 기준입니다.</li>
-              <li>표의 수치는 <strong>값 (전체 대비 비율)</strong> 형식입니다.</li>
-              <li>오늘 날짜를 포함하면 GA4 특성상 일반적으로 현재 시점 기준 약 4시간 전 데이터까지만 조회될 수 있습니다. 확정 데이터는 보통 다음 날 이후가 더 안정적입니다.</li>
-            </ul>
+            <h3>GA4 데이터</h3>
+            <p>현재 단계에서는 GA4 데이터 조회를 비활성화했습니다. 이후 GA4 속성, 이벤트명, 커스텀 차원 기준이 정해지면 이 화면에 이벤트 수를 다시 연결할 수 있습니다.</p>
           </section>
           <section class="help-section">
             <h3>좌우 클릭 연동</h3>
             <ul>
               <li>왼쪽 캡처 화면의 요소를 클릭하면 오른쪽 표에서 해당 행으로 이동합니다.</li>
               <li>오른쪽 표의 행을 클릭하면 왼쪽 화면이 해당 요소 위치로 이동하고 빨간 박스를 표시합니다.</li>
-              <li>같은 ga_action/ga_label/유지기간을 가진 요소가 여러 개면 표에서는 하나로 합쳐지고, 반복 클릭하면 해당 요소들을 차례로 포커스합니다.</li>
+              <li>같은 data-category/data-action/data-area/data-label 값을 가진 요소가 여러 개 있으면 표에서는 하나의 행으로 묶고 개수를 함께 보여줍니다.</li>
               <li>왼쪽 캡처 화면의 원래 링크 이동 기능은 막혀 있습니다.</li>
             </ul>
           </section>
           <section class="help-section">
             <h3>표 사용법</h3>
             <ul>
-              <li><strong>전체 펼치기/전체 접기</strong>로 ga_action 그룹을 한 번에 열고 닫을 수 있습니다.</li>
-              <li>각 ga_action 그룹 행을 클릭하면 해당 그룹만 접거나 펼칩니다.</li>
-              <li>검색창에서 ga_action, ga_label, 유지기간을 검색할 수 있습니다.</li>
+              <li><strong>전체 펼치기/전체 접기</strong>로 data-category/data-action 그룹을 한 번에 열고 닫을 수 있습니다.</li>
+              <li>각 그룹 행을 클릭하면 해당 그룹만 접거나 펼칩니다.</li>
+              <li>검색창에서 data-category, data-action, data-area, data-label, 유지기간을 검색할 수 있습니다.</li>
               <li>열 경계선을 드래그해서 표 열 너비를 조정할 수 있습니다.</li>
               <li>왼쪽 화면과 표 사이 경계선을 드래그해서 화면 비율을 조정할 수 있습니다.</li>
             </ul>
@@ -3462,7 +4330,7 @@ function renderSnapshotCatalog() {
           <section class="help-section">
             <h3>유지기간</h3>
             <p>유지기간은 선택한 기간 안에서 같은 요소가 계속 발견된 날짜 구간입니다. 형식은 <strong>YYYY-MM-DD ~ YYYY-MM-DD</strong>입니다.</p>
-            <p>중간에 요소가 사라졌다가 다시 생기거나, ga_action/ga_label 조합이 바뀌면 유지기간이 나뉠 수 있습니다.</p>
+            <p>중간에 요소가 사라졌다가 다시 생기거나, data-category/data-action/data-area/data-label 조합이 바뀌면 유지기간이 나뉠 수 있습니다.</p>
           </section>
           <section class="help-section">
             <h3>자동 수집</h3>
@@ -3485,7 +4353,7 @@ function renderSnapshotCatalog() {
           <div class="stats" id="panelMeta"></div>
         </div>
         <div class="toolbar">
-          <input id="filterInput" type="search" placeholder="ga_action, ga_label 검색">
+          <input id="filterInput" type="search" placeholder="data-category, data-action, data-area, data-label 검색">
           <div class="toolbar-actions">
             <button id="expandAll" type="button">전체 펼치기</button>
             <button id="collapseAll" type="button">전체 접기</button>
@@ -3494,21 +4362,19 @@ function renderSnapshotCatalog() {
         <div class="table-wrap" id="tableWrap">
           <table id="gaTable">
             <colgroup id="tableColGroup">
-              <col style="width: 145px">
-              <col style="width: 225px">
-              <col style="width: 135px">
-              <col style="width: 105px">
-              <col style="width: 105px">
-              <col style="width: 105px">
+              <col style="width: 120px">
+              <col style="width: 150px">
+              <col style="width: 120px">
+              <col style="width: 250px">
+              <col style="width: 120px">
             </colgroup>
             <thead>
               <tr>
-                <th>ga_action<span class="col-resizer" data-col-index="0"></span></th>
-                <th>ga_label<span class="col-resizer" data-col-index="1"></span></th>
-                <th>유지 기간<span class="col-resizer" data-col-index="2"></span></th>
-                <th>이벤트 수<span class="col-resizer" data-col-index="3"></span></th>
-                <th>세션 수<span class="col-resizer" data-col-index="4"></span></th>
-                <th>사용자 수<span class="col-resizer" data-col-index="5"></span></th>
+                <th>data-category<span class="col-resizer" data-col-index="0"></span></th>
+                <th>data-action<span class="col-resizer" data-col-index="1"></span></th>
+                <th>data-area<span class="col-resizer" data-col-index="2"></span></th>
+                <th>data-label<span class="col-resizer" data-col-index="3"></span></th>
+                <th>유지 기간<span class="col-resizer" data-col-index="4"></span></th>
               </tr>
             </thead>
             <tbody id="periodRows"></tbody>
@@ -3543,6 +4409,7 @@ function renderSnapshotCatalog() {
     const gaTable = document.getElementById('gaTable');
     const tableColGroup = document.getElementById('tableColGroup');
     const periodRows = document.getElementById('periodRows');
+    const GA4_METRICS_ENABLED = ${GA4_METRICS_ENABLED ? 'true' : 'false'};
     const HELP_SEEN_KEY = 'ga-snapshot-help-seen-v3';
     const TOUR_STEPS = [
       {
@@ -3553,7 +4420,7 @@ function renderSnapshotCatalog() {
       {
         target: '#dateControls',
         title: '기간 선택',
-        body: '시작일과 종료일로 조회 기간을 정합니다. 오늘 날짜를 포함하면 GA4 특성상 일반적으로 현재 시점 기준 약 4시간 전 데이터까지만 조회될 수 있습니다.',
+        body: '시작일과 종료일로 조회 기간을 정합니다. 선택 기간 안에서 발견된 어트리뷰트 요소와 유지기간을 볼 수 있습니다.',
       },
       {
         target: '#splitter',
@@ -3573,12 +4440,12 @@ function renderSnapshotCatalog() {
       {
         target: '.toolbar-actions',
         title: '전체 펼치기/접기',
-        body: 'ga_action 그룹을 한 번에 펼치거나 접을 수 있습니다. 그룹 행을 클릭하면 해당 그룹만 따로 열고 닫을 수 있습니다.',
+        body: 'data-category/data-action 그룹을 한 번에 펼치거나 접을 수 있습니다. 그룹 행을 클릭하면 해당 그룹만 따로 열고 닫을 수 있습니다.',
       },
       {
         target: '#helpButton',
         title: '상세 도움말',
-        body: '수집 로직, GA4 조회 기준, 유지기간 의미가 궁금하면 언제든 이 버튼을 눌러 자세한 도움말을 볼 수 있습니다.',
+        body: '수집 로직과 유지기간 의미가 궁금하면 언제든 이 버튼을 눌러 자세한 도움말을 볼 수 있습니다.',
       },
     ];
     const collapsedGroups = new Set();
@@ -3685,7 +4552,7 @@ function renderSnapshotCatalog() {
         renderPeriodRows();
       });
       collapseAllButton.addEventListener('click', () => {
-        for (const record of periodRecords) collapsedGroups.add(groupIdForAction(record.ga_action));
+        for (const record of periodRecords) collapsedGroups.add(groupIdForAction(record.ga_category, record.ga_action));
         renderPeriodRows();
       });
       helpButton.addEventListener('click', openHelp);
@@ -3775,7 +4642,7 @@ function renderSnapshotCatalog() {
         return sum + (Number.parseFloat(col.style.width) || col.getBoundingClientRect().width || 0);
       }, 0);
       const visibleWidth = Math.max(0, tableWrap.clientWidth - 1);
-      const nextWidth = Math.max(820, Math.ceil(totalWidth), visibleWidth);
+      const nextWidth = Math.max(760, Math.ceil(totalWidth), visibleWidth);
       gaTable.style.width = nextWidth + 'px';
       gaTable.style.minWidth = nextWidth + 'px';
     }
@@ -3834,13 +4701,22 @@ function renderSnapshotCatalog() {
 
       const splitterWidth = splitter.getBoundingClientRect().width || 10;
       const minPreview = mobile ? 300 : 320;
-      const preferredPreview = mobile ? 392 : 420;
       const minPanel = 360;
       const maxPreview = Math.max(minPreview, available - splitterWidth - minPanel);
-      const previewWidth = Math.max(minPreview, Math.min(preferredPreview, maxPreview));
-      const panelWidth = Math.max(minPanel, available - previewWidth - splitterWidth);
+      const preferredPanel = mobile ? null : getFullTablePanelWidth();
+      const panelWidth = mobile
+        ? Math.max(minPanel, available - Math.max(minPreview, Math.min(392, maxPreview)) - splitterWidth)
+        : Math.max(minPanel, Math.min(preferredPanel, available - splitterWidth - minPreview));
+      const previewWidth = Math.max(minPreview, available - panelWidth - splitterWidth);
 
       workspace.style.gridTemplateColumns = previewWidth + 'px ' + splitterWidth + 'px ' + panelWidth + 'px';
+    }
+
+    function getFullTablePanelWidth() {
+      const columnWidth = Array.from(tableColGroup.children).reduce((sum, col) => {
+        return sum + (Number.parseFloat(col.style.width) || col.getBoundingClientRect().width || 0);
+      }, 0);
+      return Math.max(760, Math.ceil(columnWidth)) + 24;
     }
 
     function getWorkspaceTrackWidth() {
@@ -3859,8 +4735,8 @@ function renderSnapshotCatalog() {
 
       ga4RequestId += 1;
       ga4Status = {
-        state: runs.length ? 'loading' : 'idle',
-        message: runs.length ? '조회 중' : '대기',
+        state: GA4_METRICS_ENABLED && runs.length ? 'loading' : 'disabled',
+        message: GA4_METRICS_ENABLED && runs.length ? '조회 중' : 'GA4 보류',
         totals: emptyMetrics(),
         rowCount: 0,
       };
@@ -3897,7 +4773,9 @@ function renderSnapshotCatalog() {
       tableWrap.scrollLeft = 0;
       updateMeta(runs, latestRun, latestTarget);
       loadContent(latestRun, latestTarget);
-      scheduleGa4MetricsRefresh({ targetId, startDate: startDateInput.value, endDate: endDateInput.value, requestId: ga4RequestId });
+      if (GA4_METRICS_ENABLED) {
+        scheduleGa4MetricsRefresh({ targetId, startDate: startDateInput.value, endDate: endDateInput.value, requestId: ga4RequestId });
+      }
     }
 
     function getSelectedRuns(targetId) {
@@ -3938,6 +4816,19 @@ function renderSnapshotCatalog() {
     }
 
     async function refreshGa4Metrics({ targetId, startDate, endDate, requestId }) {
+      if (!GA4_METRICS_ENABLED) {
+        ga4Status = {
+          state: 'disabled',
+          message: 'GA4 보류',
+          totals: emptyMetrics(),
+          rowCount: 0,
+        };
+        applyGa4Metrics({});
+        renderPeriodRows();
+        updateMetaForCurrentSelection();
+        return;
+      }
+
       if (location.protocol === 'file:') {
         ga4Status = {
           state: 'error',
@@ -3953,7 +4844,7 @@ function renderSnapshotCatalog() {
 
       try {
         const params = new URLSearchParams({ targetId, startDate, endDate });
-        const response = await fetch('/api/ga4-metrics?' + params.toString(), {
+        const response = await fetch('../api/ga4-metrics?' + params.toString(), {
           method: 'GET',
           cache: 'no-store',
           headers: { Accept: 'application/json' },
@@ -4013,14 +4904,20 @@ function renderSnapshotCatalog() {
       for (const run of runs) {
         const target = getTarget(run, targetId);
         for (const element of target?.elements || []) {
-          const key = element.periodKey || element.stableKey || [targetId, element.ga_action, element.ga_label, element.href].join('|');
-          const metricKey = element.ga4MetricKey || ga4MetricKey(element.ga_action || '(missing)', element.ga_label || '');
+          const category = element.ga_category || element.data_category || '(missing)';
+          const action = element.ga_action || element.data_action || '(missing)';
+          const area = element.ga_area || element.data_area || '';
+          const label = element.ga_label || element.data_label || '';
+          const key = element.periodKey || element.stableKey || [targetId, category, action, area, label, element.href].join('|');
+          const metricKey = element.ga4MetricKey || ga4MetricKey(action, label);
           let record = byKey.get(key);
           if (!record) {
             record = {
               key,
-              ga_action: element.ga_action || '(missing)',
-              ga_label: element.ga_label || '',
+              ga_category: category,
+              ga_action: action,
+              ga_area: area,
+              ga_label: label,
               href: element.href || null,
               metricKey,
               occurrences: [],
@@ -4037,10 +4934,17 @@ function renderSnapshotCatalog() {
             targetId,
             contentPath: target.contentPath,
             snapshotId: element.snapshotId,
+            highlightSnapshotId: element.highlightSnapshotId || element.snapshotId,
+            virtualState: element.virtualState || '',
             periodKey: element.periodKey,
-            ga_action: element.ga_action || '(missing)',
-            ga_label: element.ga_label || '',
+            ga_category: category,
+            ga_action: action,
+            ga_area: area,
+            ga_label: label,
             href: element.href || null,
+            product_sku: element.product_sku || '',
+            product_price: element.product_price || '',
+            product_slug: element.product_slug || '',
             index: element.index || 0,
             ga4: emptyMetrics(),
           });
@@ -4071,7 +4975,7 @@ function renderSnapshotCatalog() {
 
       for (const record of records) {
         const periodText = formatPeriods(record.periods);
-        const mergeKey = 'merged:' + record.metricKey + ':' + periodText;
+        const mergeKey = 'merged:' + (record.ga_category || '(missing)') + ':' + (record.ga_area || '') + ':' + record.metricKey + ':' + periodText;
         let merged = mergedByKey.get(mergeKey);
         if (!merged) {
           merged = {
@@ -4134,14 +5038,16 @@ function renderSnapshotCatalog() {
       const groupByAction = new Map();
 
       for (const record of periodRecords) {
-        const haystack = [record.ga_action, record.ga_label, record.href, formatPeriods(record.periods)].filter(Boolean).join(' ').toLowerCase();
+        const haystack = [record.ga_category, record.ga_action, record.ga_area, record.ga_label, record.href, formatPeriods(record.periods)].filter(Boolean).join(' ').toLowerCase();
         if (query && !haystack.includes(query)) continue;
 
+        const category = record.ga_category || '(missing)';
         const action = record.ga_action || '(missing)';
-        let group = groupByAction.get(action);
+        const groupKey = category + '::' + action;
+        let group = groupByAction.get(groupKey);
         if (!group) {
-          group = { id: groupIdForAction(action), action, records: [] };
-          groupByAction.set(action, group);
+          group = { id: groupIdForAction(category, action), category, action, label: category + ' / ' + action, records: [] };
+          groupByAction.set(groupKey, group);
           groups.push(group);
         }
         group.records.push(record);
@@ -4150,7 +5056,6 @@ function renderSnapshotCatalog() {
       periodRows.innerHTML = groups
         .map((group) => {
           const collapsed = collapsedGroups.has(group.id);
-          const groupMetrics = sumMetrics(group.records.map((record) => record.ga4));
           const rows = collapsed
             ? ''
             : group.records
@@ -4158,30 +5063,24 @@ function renderSnapshotCatalog() {
                   const active = activeRecordKey === record.key ? ' active' : '';
                   const occurrenceBadge = record.currentOccurrenceCount > 1 ? '<small>' + record.currentOccurrenceCount + ' elements</small>' : '';
                   return '<tr class="item-row' + active + '" data-key="' + escapeHtml(record.key) + '" data-group-id="' + escapeHtml(group.id) + '">' +
+                    '<td><code>' + escapeHtml(record.ga_category || '(missing)') + '</code></td>' +
                     '<td><code>' + escapeHtml(record.ga_action || '(missing)') + '</code></td>' +
+                    '<td><code>' + escapeHtml(record.ga_area || '') + '</code></td>' +
                     '<td><code>' + escapeHtml(record.ga_label) + '</code>' + occurrenceBadge + '</td>' +
                     '<td><span class="period">' + escapeHtml(formatPeriods(record.periods)) + '</span></td>' +
-                    '<td class="metric">' + formatMetric(record.ga4.eventCount, 'eventCount') + '</td>' +
-                    '<td class="metric">' + formatMetric(record.ga4.sessions, 'sessions') + '</td>' +
-                    '<td class="metric">' + formatMetric(record.ga4.activeUsers, 'activeUsers') + '</td>' +
                   '</tr>';
                 })
                 .join('');
 
           return '<tr class="group-row" data-group-id="' + escapeHtml(group.id) + '">' +
-            '<td colspan="3"><button class="group-toggle" type="button">' +
+            '<td colspan="5"><button class="group-toggle" type="button">' +
             '<span class="group-state">' + (collapsed ? '[+]' : '[-]') + '</span>' +
-            '<span>' + escapeHtml(group.action) + '</span>' +
+            '<span>' + escapeHtml(group.label) + '</span>' +
             '<small>' + group.records.length + ' items</small>' +
             '</button></td>' +
-            '<td class="metric">' + formatMetric(groupMetrics.eventCount, 'eventCount') + '</td>' +
-            '<td class="metric">' + formatMetric(groupMetrics.sessions, 'sessions') + '</td>' +
-            '<td class="metric">' + formatMetric(groupMetrics.activeUsers, 'activeUsers') + '</td>' +
             '</tr>' + rows;
         })
         .join('');
-
-      periodRows.insertAdjacentHTML('afterbegin', renderTotalRow());
 
       for (const row of periodRows.querySelectorAll('tr.group-row')) {
         row.addEventListener('click', () => {
@@ -4205,13 +5104,12 @@ function renderSnapshotCatalog() {
     }
 
     function renderStatusRow(message) {
-      periodRows.innerHTML = '<tr class="status-row"><td colspan="6">' + escapeHtml(message) + '</td></tr>';
+      periodRows.innerHTML = '<tr class="status-row"><td colspan="5">' + escapeHtml(message) + '</td></tr>';
     }
 
     function renderTotalRow() {
-      const category = ga4Status.eventCategory || (targetSelect.value.includes('mobile') ? 'MTWD_main' : 'TWD_main');
       return '<tr class="total-row">' +
-        '<td colspan="3"><strong>총합</strong><small>click · ' + escapeHtml(category) + '</small></td>' +
+        '<td colspan="3"><strong>총합</strong><small>click</small></td>' +
         '<td class="metric">' + formatMetric(ga4Status.totals.eventCount, 'eventCount') + '</td>' +
         '<td class="metric">' + formatMetric(ga4Status.totals.sessions, 'sessions') + '</td>' +
         '<td class="metric">' + formatMetric(ga4Status.totals.activeUsers, 'activeUsers') + '</td>' +
@@ -4394,7 +5292,7 @@ function renderSnapshotCatalog() {
     function setActiveRow(key, options = {}) {
       const { scrollRow = true } = options;
       const record = recordByKey.get(key);
-      if (record) collapsedGroups.delete(groupIdForAction(record.ga_action));
+      if (record) collapsedGroups.delete(groupIdForAction(record.ga_category, record.ga_action));
       const previousScrollTop = tableWrap.scrollTop;
       const previousScrollLeft = tableWrap.scrollLeft;
       activeRecordKey = key;
@@ -4444,7 +5342,7 @@ function renderSnapshotCatalog() {
 
       const scale = Math.min(1, preview.clientWidth / sourceViewportWidth);
       contentFrame.style.width = sourceViewportWidth + 'px';
-      contentFrame.style.minWidth = sourceViewportWidth + 'px';
+      contentFrame.style.minWidth = '';
       contentFrame.style.height = Math.ceil(preview.clientHeight / scale) + 'px';
       contentFrame.style.transform = 'scale(' + scale + ')';
     }
@@ -4466,7 +5364,7 @@ function renderSnapshotCatalog() {
       );
 
       const style = doc.createElement('style');
-      style.textContent = 'a, button, [role="button"], [ga_label] { cursor: pointer !important; }';
+      style.textContent = 'a, button, [role="button"], [data-category], [data-action], [data-area], [data-label] { cursor: pointer !important; }';
       doc.head?.append(style);
     }
 
@@ -4487,21 +5385,43 @@ function renderSnapshotCatalog() {
         if (occurrence) return occurrence;
       }
 
-      const labelElement = target.closest('[ga_label]');
+      const labelElement = target.closest('[data-category], [data-action], [data-area], [data-label]');
       if (!labelElement) return null;
-      const gaLabel = labelElement.getAttribute('ga_label') || '';
-      const gaAction = labelElement.closest('[ga_action]')?.getAttribute('ga_action') || null;
+      const gaCategory = labelElement.getAttribute('data-category') || '';
+      const gaAction = labelElement.getAttribute('data-action') || '';
+      const gaArea = labelElement.getAttribute('data-area') || '';
+      const gaLabel = readGaLabel(labelElement, gaAction);
       const anchor = labelElement.closest('a[href]');
       const href = anchor?.href || null;
 
       for (const record of periodRecords) {
         const occurrence = record.occurrences.find(
-          (item) => item.runId === currentRun.runId && item.ga_label === gaLabel && item.ga_action === gaAction && (!href || item.href === href),
+          (item) =>
+            item.runId === currentRun.runId &&
+            item.ga_category === gaCategory &&
+            item.ga_action === gaAction &&
+            item.ga_area === gaArea &&
+            item.ga_label === gaLabel &&
+            (!href || item.href === href),
         );
         if (occurrence) return occurrence;
       }
 
       return null;
+    }
+
+    function readGaLabel(element, action) {
+      if (action === 'add_to_wishlist') {
+        const productElement = element.closest?.('[product-name], [data-product-name], [product_name]') || element;
+        const productName =
+          productElement.getAttribute?.('product-name') ||
+          productElement.getAttribute?.('data-product-name') ||
+          productElement.getAttribute?.('product_name') ||
+          '';
+        if (productName.trim()) return productName.trim();
+      }
+
+      return element.getAttribute('data-label') || '';
     }
 
     function highlightOccurrence(occurrence) {
@@ -4511,11 +5431,11 @@ function renderSnapshotCatalog() {
       if (!target) return;
 
       resetPreviewContext(doc);
-      revealTargetContext(target);
+      revealTargetContext(target, occurrence);
       revealHiddenContext(target);
       const highlightTarget = resolveHighlightTarget(doc, target);
 
-      highlightTarget.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+      scrollIntoViewVertically(doc, highlightTarget);
       highlightedElement = highlightTarget;
       doc.defaultView.requestAnimationFrame(() => drawHighlightBoxes(doc, [highlightTarget]));
     }
@@ -4528,8 +5448,8 @@ function renderSnapshotCatalog() {
       const focusTarget = findTarget(doc, focusOccurrence);
       if (!focusTarget) return;
 
-      revealTargetContext(focusTarget);
-      revealHiddenContext(focusTarget);
+      const contextTarget = revealTargetContext(focusTarget, focusOccurrence) || focusTarget;
+      revealHiddenContext(contextTarget);
 
       const currentRunOccurrences = record.occurrences
         .filter((occurrence) => occurrence.runId === focusOccurrence.runId)
@@ -4542,28 +5462,35 @@ function renderSnapshotCatalog() {
         highlightTargets.push(resolveHighlightTarget(doc, target));
       }
 
-      const focusHighlightTarget = resolveHighlightTarget(doc, findTarget(doc, focusOccurrence) || focusTarget);
-      focusHighlightTarget.scrollIntoView({ block: 'center', inline: 'center', behavior: 'auto' });
+      const focusHighlightTarget = resolveHighlightTarget(doc, contextTarget);
+      scrollIntoViewVertically(doc, focusHighlightTarget);
       highlightedElement = focusHighlightTarget;
       doc.defaultView.requestAnimationFrame(() => drawHighlightBoxes(doc, highlightTargets.length ? highlightTargets : [focusHighlightTarget]));
     }
 
     function findTarget(doc, occurrence) {
-      if (occurrence.snapshotId) {
-        const direct = doc.querySelector('[data-ga-snapshot-id="' + cssEscape(occurrence.snapshotId) + '"]');
+      const snapshotIds = Array.from(new Set([occurrence.snapshotId, occurrence.highlightSnapshotId].filter(Boolean)));
+      for (const snapshotId of snapshotIds) {
+        const direct = doc.querySelector('[data-ga-snapshot-id="' + cssEscape(snapshotId) + '"]');
         if (direct) {
           return direct.closest('a,button,input,select,textarea,[role="button"],[onclick],[tabindex]') || direct;
         }
 
-        const highlighted = doc.querySelector('[data-ga-highlight-ids~="' + cssEscape(occurrence.snapshotId) + '"]');
+        const highlighted = doc.querySelector('[data-ga-highlight-ids~="' + cssEscape(snapshotId) + '"]');
         if (highlighted) return highlighted;
       }
 
-      const candidates = Array.from(doc.querySelectorAll('[ga_label]')).filter(
-        (element) => element.getAttribute('ga_label') === occurrence.ga_label,
-      );
+      const candidates = Array.from(doc.querySelectorAll('[data-category], [data-action], [data-area], [data-label]'));
       const actionMatches = candidates.filter(
-        (element) => (element.closest('[ga_action]')?.getAttribute('ga_action') || null) === occurrence.ga_action,
+        (element) => {
+          const action = element.getAttribute('data-action') || '';
+          return (
+            (element.getAttribute('data-category') || '') === (occurrence.ga_category || '') &&
+            action === (occurrence.ga_action || '') &&
+            (element.getAttribute('data-area') || '') === (occurrence.ga_area || '') &&
+            readGaLabel(element, action) === (occurrence.ga_label || '')
+          );
+        },
       );
       const hrefMatches = actionMatches.filter((element) => {
         const anchor = element.closest('a[href]');
@@ -4573,21 +5500,35 @@ function renderSnapshotCatalog() {
       return fallback?.closest('a,button,input,select,textarea,[role="button"],[onclick],[tabindex]') || fallback || null;
     }
 
-    function revealTargetContext(element) {
-      const slide = element.closest?.('.swiper-slide');
+    function revealTargetContext(element, item = {}) {
+      revealNavigationContext(element);
+      const virtualTarget = applyVirtualPreviewState(element, item);
+      const productTarget = applyMobileLatestProductState(element, item) || virtualTarget;
+
+      const slide = resolveContextSlide(element, item);
       const wrapper = slide?.parentElement;
 
       if (slide && wrapper) {
+        const isFadeSwiper = Boolean(slide.closest?.('.swiper-fade'));
         const offset = slide.offsetLeft || 0;
         rememberElementState(wrapper);
         wrapper.style.transitionDuration = '0ms';
         wrapper.style.transitionProperty = 'none';
-        wrapper.style.transform = 'translate3d(' + -offset + 'px, 0px, 0px)';
+        wrapper.style.transform = isFadeSwiper ? 'translate3d(0px, 0px, 0px)' : 'translate3d(' + -offset + 'px, 0px, 0px)';
 
         wrapper.querySelectorAll('.swiper-slide-active, .swiper-slide-prev, .swiper-slide-next').forEach((candidate) => {
           rememberElementState(candidate);
           candidate.classList.remove('swiper-slide-active', 'swiper-slide-prev', 'swiper-slide-next');
         });
+
+        if (isFadeSwiper) {
+          for (const candidate of Array.from(wrapper.children)) {
+            if (candidate === slide) continue;
+            rememberElementState(candidate);
+            candidate.style.opacity = '0';
+            candidate.style.zIndex = '0';
+          }
+        }
 
         rememberElementState(slide);
         slide.classList.add('swiper-slide-active');
@@ -4595,20 +5536,358 @@ function renderSnapshotCatalog() {
         slide.previousElementSibling?.classList.add('swiper-slide-prev');
         if (slide.nextElementSibling) rememberElementState(slide.nextElementSibling);
         slide.nextElementSibling?.classList.add('swiper-slide-next');
+        forceLoadSlideMedia(slide, isFadeSwiper);
       }
 
-      let current = element.parentElement;
-      while (current && current !== element.ownerDocument.body) {
-        const style = element.ownerDocument.defaultView.getComputedStyle(current);
-        const canScrollX = /(auto|scroll)/.test(style.overflowX) && current.scrollWidth > current.clientWidth;
-        if (canScrollX) {
-          const currentRect = current.getBoundingClientRect();
-          const elementRect = element.getBoundingClientRect();
-          current.scrollLeft += elementRect.left - currentRect.left - current.clientWidth / 2 + elementRect.width / 2;
-          break;
+      return productTarget || element;
+    }
+
+    function applyVirtualPreviewState(element, item) {
+      if (item?.virtualState !== 'look_view') return null;
+      const info = findLatestProductInfo(element);
+      const button =
+        info?.querySelector('button[data-action="Latest"][data-area="product_view"], button[data-area="look_view"]') ||
+        (element.matches?.('button') ? element : element.closest?.('button'));
+      if (!button) return null;
+
+      rememberElementState(button);
+      rememberElementAttributes(button, ['data-area']);
+      rememberElementText(button);
+      button.setAttribute('data-area', 'look_view');
+      button.textContent = 'LOOK VIEW';
+      button.style.display = 'inline-block';
+      button.style.visibility = 'visible';
+      button.style.opacity = '1';
+      return button;
+    }
+
+    function applyMobileLatestProductState(element, item) {
+      const meta = getProductPreviewMeta(item);
+      if (!meta) return null;
+
+      const info = findLatestProductInfo(element);
+      const productLink =
+        info?.querySelector('a[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"], a[href*="/item/"]') ||
+        null;
+      const wishlistButton = info?.querySelector('[data-action="add_to_wishlist"]') || null;
+      const sourceProductLink = element.closest?.('[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"]');
+
+      if (info) {
+        rememberElementState(info);
+        info.style.display = 'flex';
+        info.style.visibility = 'visible';
+        info.style.opacity = '1';
+      }
+
+      updateLatestProductLink(productLink, meta);
+      updateLatestProductLink(sourceProductLink, meta);
+      updateLatestProductText(info, meta);
+      updateWishlistButton(wishlistButton, meta);
+
+      if ((item?.virtualState === 'add_to_wishlist' || item?.ga_action === 'add_to_wishlist') && wishlistButton) {
+        return wishlistButton;
+      }
+
+      return null;
+    }
+
+    function findLatestProductInfo(element) {
+      const doc = element.ownerDocument;
+      const section = element.closest?.('.main-new-arrivals') || doc.querySelector('.main-new-arrivals');
+      if (!section) return null;
+
+      return (
+        Array.from(section.querySelectorAll('.arrivals-product-info')).find((candidate) =>
+          candidate.querySelector('[data-action="add_to_wishlist"]'),
+        ) ||
+        section.querySelector('.arrivals-product-info') ||
+        null
+      );
+    }
+
+    function updateLatestProductLink(link, meta) {
+      if (!link) return;
+
+      rememberElementAttributes(link, ['data-label', 'product-sku', 'product-price', 'href']);
+      link.setAttribute('data-label', meta.productName);
+      setAttributeIfValue(link, 'product-sku', meta.productSku);
+      setAttributeIfValue(link, 'product-price', meta.productPrice);
+      setAttributeIfValue(link, 'href', meta.href);
+    }
+
+    function updateLatestProductText(info, meta) {
+      if (!info) return;
+
+      const nameElement = info.querySelector('h3');
+      if (nameElement && meta.productName) {
+        rememberElementText(nameElement);
+        nameElement.textContent = meta.productName;
+      }
+
+      const priceElement = Array.from(info.querySelectorAll('span,p')).find((candidate) =>
+        /^\\$?\\d/.test(normalizePreviewText(candidate.textContent || '')),
+      );
+      const priceText = formatProductPrice(meta.productPrice);
+      if (priceElement && priceText) {
+        rememberElementText(priceElement);
+        priceElement.textContent = priceText;
+      }
+    }
+
+    function updateWishlistButton(button, meta) {
+      if (!button) return;
+
+      rememberElementState(button);
+      rememberElementAttributes(button, [
+        'data-category',
+        'data-action',
+        'product-name',
+        'product-sku',
+        'product-price',
+        'aria-label',
+        'title',
+      ]);
+      button.setAttribute('data-category', 'ecommerce');
+      button.setAttribute('data-action', 'add_to_wishlist');
+      button.setAttribute('product-name', meta.productName);
+      setAttributeIfValue(button, 'product-sku', meta.productSku);
+      setAttributeIfValue(button, 'product-price', meta.productPrice);
+      button.setAttribute('aria-label', 'Add to wishlist ' + meta.productName);
+      button.setAttribute('title', 'Add to wishlist ' + meta.productName);
+      button.style.visibility = 'visible';
+      button.style.opacity = '1';
+    }
+
+    function resolveContextSlide(element, item) {
+      const directSlide = element.closest?.('.swiper-slide');
+      if (directSlide) return directSlide;
+
+      const meta = getProductPreviewMeta(item);
+      if (!meta) return null;
+
+      const doc = element.ownerDocument;
+      const section = element.closest?.('.main-new-arrivals') || doc.querySelector('.main-new-arrivals');
+      return findLatestMainSlide(section, meta);
+    }
+
+    function findLatestMainSlide(section, meta) {
+      if (!section) return null;
+
+      const mainSlides = Array.from(section.querySelectorAll('.arrivals-main-swiper .swiper-slide'));
+      const slides = mainSlides.length ? mainSlides : Array.from(section.querySelectorAll('.swiper-slide'));
+      return (
+        slides.find((slide) => {
+          const link = slide.querySelector('[data-category="Homepage"][data-action="Latest"][data-area="more_pdp"]');
+          const sku = normalizePreviewText(link?.getAttribute('product-sku') || '');
+          const name =
+            productNameFromAlt(slide.querySelector('img[alt]')?.getAttribute('alt') || '') ||
+            normalizePreviewText(link?.getAttribute('data-label') || '');
+          return (
+            (meta.productSku && sku === meta.productSku) ||
+            (meta.productName && name === meta.productName)
+          );
+        }) || null
+      );
+    }
+
+    function forceLoadSlideMedia(slide, isFadeSwiper) {
+      const win = slide.ownerDocument.defaultView;
+      const style = win.getComputedStyle(slide);
+
+      rememberElementState(slide);
+      if (style.display === 'none') slide.style.display = 'block';
+      slide.style.visibility = 'visible';
+      slide.style.opacity = '1';
+      slide.style.zIndex = '10';
+      slide.style.pointerEvents = 'auto';
+      if (isFadeSwiper && !slide.style.transform) {
+        slide.style.transform = 'translate3d(' + -(slide.offsetLeft || 0) + 'px, 0px, 0px)';
+      }
+
+      for (const media of slide.querySelectorAll('picture, source, img, video')) {
+        rememberElementState(media);
+        media.style.visibility = 'visible';
+        media.style.opacity = '1';
+
+        if (media.tagName === 'SOURCE') {
+          const srcset = media.getAttribute('srcset') || media.getAttribute('data-srcset');
+          if (srcset) media.setAttribute('srcset', srcset);
+          continue;
         }
+
+        if (media.tagName === 'IMG') {
+          media.setAttribute('loading', 'eager');
+          media.setAttribute('decoding', 'sync');
+          const src =
+            media.getAttribute('src') ||
+            media.getAttribute('data-src') ||
+            media.getAttribute('data-original') ||
+            media.getAttribute('data-lazy-src');
+          const srcset = media.getAttribute('srcset') || media.getAttribute('data-srcset');
+          if (src) media.setAttribute('src', src);
+          if (srcset) media.setAttribute('srcset', srcset);
+          if (typeof media.decode === 'function') media.decode().catch(() => {});
+          continue;
+        }
+
+        if (media.tagName === 'VIDEO') {
+          media.setAttribute('preload', 'auto');
+          media.load?.();
+        }
+      }
+    }
+
+    function getProductPreviewMeta(item) {
+      const category = item?.ga_category || item?.data_category || '';
+      const action = item?.ga_action || item?.data_action || '';
+      const area = item?.ga_area || item?.data_area || '';
+      const isLatestProduct =
+        category === 'Homepage' &&
+        action === 'Latest' &&
+        (area === 'more_pdp' || area === 'product_view' || area === 'look_view');
+      const isWishlist = action === 'add_to_wishlist' || item?.virtualState === 'add_to_wishlist';
+      if (!isLatestProduct && !isWishlist) return null;
+
+      const productName = normalizePreviewText(item?.ga_label || item?.data_label || '');
+      if (!productName) return null;
+
+      return {
+        productName,
+        productSku: normalizePreviewText(item?.product_sku || item?.productSku || ''),
+        productPrice: normalizePreviewText(item?.product_price || item?.productPrice || ''),
+        productSlug: normalizePreviewText(item?.product_slug || item?.productSlug || ''),
+        href: item?.href || '',
+      };
+    }
+
+    function productNameFromAlt(altText) {
+      const text = normalizePreviewText(altText);
+      if (!text) return '';
+
+      const withoutPrefix = text.replace(/^Model wearing the\\s+/i, '').replace(/[.。]+$/g, '').trim();
+      const descriptor = withoutPrefix.match(
+        /\\s+(Black|Silver|Gray|Grey|Gold|Brown|Red|Blue|Green|Pink|Purple|White|Yellow|Clear|Tortoise|Ivory|Orange|Beige)\\s+(Acetate|Metal|Mixed|Nylon|Titanium|Plastic|Stainless|TR|Wood|Optical)\\b/i,
+      );
+      if (descriptor?.index > 0) return withoutPrefix.slice(0, descriptor.index).trim();
+
+      const framedIndex = withoutPrefix.search(/\\s+framed\\s+/i);
+      if (framedIndex > 0) return withoutPrefix.slice(0, framedIndex).trim();
+
+      return withoutPrefix;
+    }
+
+    function formatProductPrice(price) {
+      const text = normalizePreviewText(price || '');
+      if (!text) return '';
+      return text.startsWith('$') ? text : '$' + text;
+    }
+
+    function setAttributeIfValue(element, name, value) {
+      const text = normalizePreviewText(value || '');
+      if (text) element.setAttribute(name, text);
+    }
+
+    function normalizePreviewText(text) {
+      return String(text || '').replace(/\\s+/g, ' ').trim();
+    }
+
+    function revealNavigationContext(element) {
+      const trackingElement = element.closest?.('[data-category], [data-action], [data-area], [data-label]');
+      if ((trackingElement?.getAttribute('data-category') || '') !== 'Navigation') return;
+
+      const nav = trackingElement.closest('nav');
+      const menu = nav?.closest('.header-navigation-menu');
+      const isMobileNav = nav && String(nav.className || '').includes('Header_mobile-nav');
+
+      if (isMobileNav && menu) {
+        rememberElementState(menu);
+        menu.style.display = 'block';
+        menu.style.position = 'fixed';
+        menu.style.inset = '0';
+        menu.style.width = '100%';
+        menu.style.height = '100vh';
+        menu.style.zIndex = '100000';
+        menu.style.background = '#fff';
+        menu.style.color = '#111';
+        menu.style.padding = '84px 24px 32px';
+        menu.style.overflowY = 'auto';
+        menu.style.overflowX = 'hidden';
+
+        for (const siblingNav of menu.querySelectorAll('nav')) {
+          rememberElementState(siblingNav);
+          siblingNav.style.display = siblingNav === nav ? 'block' : 'none';
+        }
+
+        rememberElementState(nav);
+        nav.style.display = 'block';
+        nav.style.width = '100%';
+        nav.style.height = 'auto';
+        nav.style.color = '#111';
+
+        for (const menuItem of nav.children) {
+          rememberElementState(menuItem);
+          menuItem.style.display = 'flex';
+          menuItem.style.visibility = 'visible';
+          menuItem.style.opacity = '1';
+          menuItem.style.transform = 'none';
+          menuItem.style.height = 'auto';
+          menuItem.style.maxHeight = 'none';
+          menuItem.style.overflow = 'visible';
+        }
+
+        for (const textElement of nav.querySelectorAll('a, button')) {
+          rememberElementState(textElement);
+          textElement.style.display = 'inline-block';
+          textElement.style.color = '#111';
+          textElement.style.visibility = 'visible';
+          textElement.style.opacity = '1';
+          textElement.style.transform = 'none';
+        }
+      } else if (nav) {
+        for (const submenu of nav.querySelectorAll('div')) {
+          if (!submenu.querySelector('[data-category="Navigation"]')) continue;
+          const style = element.ownerDocument.defaultView.getComputedStyle(submenu);
+          const className = String(submenu.className || '');
+          const looksLikeSubmenu = style.position === 'absolute' || className.includes('overflow-hidden') || submenu.style.height === '0px' || submenu.style.height === '0';
+          if (!looksLikeSubmenu) continue;
+
+          rememberElementState(submenu);
+          submenu.style.height = Math.max(submenu.scrollHeight, 1) + 'px';
+          submenu.style.maxHeight = 'none';
+          submenu.style.overflow = 'visible';
+          submenu.style.visibility = 'visible';
+          submenu.style.opacity = '1';
+        }
+      }
+    }
+
+    function scrollIntoViewVertically(doc, element) {
+      const scrollState = captureHorizontalScrollState(doc, element);
+      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+      restoreHorizontalScrollState(doc, scrollState);
+    }
+
+    function captureHorizontalScrollState(doc, element) {
+      const win = doc.defaultView;
+      const elements = new Set([doc.scrollingElement, doc.documentElement, doc.body].filter(Boolean));
+      let current = element;
+
+      while (current && current !== doc.body && current !== doc.documentElement) {
+        elements.add(current);
         current = current.parentElement;
       }
+
+      return {
+        windowX: win.scrollX,
+        elements: Array.from(elements).map((target) => ({ target, scrollLeft: target.scrollLeft })),
+      };
+    }
+
+    function restoreHorizontalScrollState(doc, state) {
+      for (const item of state.elements) {
+        if (item.target?.isConnected) item.target.scrollLeft = item.scrollLeft;
+      }
+      doc.defaultView.scrollTo(state.windowX, doc.defaultView.scrollY);
     }
 
     function revealHiddenContext(element) {
@@ -4754,6 +6033,32 @@ function renderSnapshotCatalog() {
       });
     }
 
+    function rememberElementAttributes(element, attributes) {
+      if (!element) return;
+      const values = attributes.map((name) => ({
+        name,
+        value: element.getAttribute?.(name),
+      }));
+
+      revealRestorers.push(() => {
+        if (!element.isConnected) return;
+        for (const item of values) {
+          if (item.value === null || item.value === undefined) element.removeAttribute?.(item.name);
+          else element.setAttribute?.(item.name, item.value);
+        }
+      });
+    }
+
+    function rememberElementText(element) {
+      if (!element) return;
+      const text = element.textContent;
+
+      revealRestorers.push(() => {
+        if (!element.isConnected) return;
+        element.textContent = text;
+      });
+    }
+
     function resolveHighlightTarget(doc, element) {
       if (isElementVisible(element)) return element;
 
@@ -4845,16 +6150,21 @@ function renderSnapshotCatalog() {
       }
 
       const counts = latestTarget.counts || {};
-      const ga4Text = ga4Status.state === 'ok'
-        ? 'ok ' + formatNumber(ga4Status.totals.eventCount) + ' events'
-        : ga4Status.message + (ga4Status.detail ? ' (' + ga4Status.detail + ')' : '');
-      stats.innerHTML = [
+      const items = [
         '<strong>' + escapeHtml(String(runs.length)) + '</strong> days',
         '<strong>' + escapeHtml(String(periodRecords.length)) + '</strong> elements',
-        '<strong>' + escapeHtml(String(counts.contentDomGaLabelElements || latestTarget.elements?.length || 0)) + '</strong> latest DOM labels',
-        '<strong>GA4</strong> ' + escapeHtml(ga4Text),
+        '<strong>' + escapeHtml(String(counts.contentDomAttributeElements || counts.contentDomGaLabelElements || latestTarget.elements?.length || 0)) + '</strong> latest DOM attributes',
         escapeHtml(latestTarget.finalUrl || latestTarget.url || ''),
-      ].join('<span>|</span>');
+      ];
+
+      if (GA4_METRICS_ENABLED) {
+        const ga4Text = ga4Status.state === 'ok'
+          ? 'ok ' + formatNumber(ga4Status.totals.eventCount) + ' events'
+          : ga4Status.message + (ga4Status.detail ? ' (' + ga4Status.detail + ')' : '');
+        items.splice(3, 0, '<strong>GA4</strong> ' + escapeHtml(ga4Text));
+      }
+
+      stats.innerHTML = items.join('<span>|</span>');
     }
 
     function buildDatePeriods(occurrences, selectedDates) {
@@ -4948,8 +6258,9 @@ function renderSnapshotCatalog() {
       }
     }
 
-    function groupIdForAction(action) {
-      return 'group-' + btoa(unescape(encodeURIComponent(action || '(missing)'))).replace(/=+$/g, '').replace(/[^a-zA-Z0-9_-]/g, '-');
+    function groupIdForAction(category, action) {
+      const value = (category || '(missing)') + '::' + (action || '(missing)');
+      return 'group-' + btoa(unescape(encodeURIComponent(value))).replace(/=+$/g, '').replace(/[^a-zA-Z0-9_-]/g, '-');
     }
 
     function cssEscape(value) {
@@ -4991,8 +6302,31 @@ function dateFromIso(value) {
   return date.toISOString().slice(0, 10);
 }
 
+function isConfiguredTargetUrl(value) {
+  const configured = normalizeComparableUrl(TARGET_URL);
+  const candidate = normalizeComparableUrl(value);
+  return Boolean(configured && candidate && configured === candidate);
+}
+
+function normalizeComparableUrl(value) {
+  if (!value) return '';
+
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname.replace(/\/+$/g, '')}`;
+  } catch {
+    return String(value).replace(/[?#].*$/, '').replace(/\/+$/g, '');
+  }
+}
+
 function makePeriodKey(targetId, element) {
-  const base = [element.ga_action || '', element.ga_label || '', element.href || ''].join('|');
+  const base = [
+    element.ga_category || element.data_category || '',
+    element.ga_action || element.data_action || '',
+    element.ga_area || element.data_area || '',
+    element.ga_label || element.data_label || '',
+    element.href || '',
+  ].join('|');
   const ordinal = element.sourceIndex || element.index || 1;
   return `${targetId}:${hashStringNode(base)}:${ordinal}`;
 }
@@ -5009,8 +6343,14 @@ function toCsv(elements) {
     'stableKey',
     'sourceIndex',
     'status',
+    'ga_category',
     'ga_action',
+    'ga_area',
     'ga_label',
+    'data_category',
+    'data_action',
+    'data_area',
+    'data_label',
     'text',
     'href',
     'labelTag',
@@ -5035,8 +6375,14 @@ function toCsv(elements) {
       element.stableKey,
       element.sourceIndex,
       element.status,
+      element.ga_category,
       element.ga_action,
+      element.ga_area,
       element.ga_label,
+      element.data_category,
+      element.data_action,
+      element.data_area,
+      element.data_label,
       element.text,
       element.href,
       element.labelTag,

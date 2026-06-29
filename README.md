@@ -1,6 +1,20 @@
-# SKT Mainpage Dashboard
+# Gentle Monster Mainpage Dashboard
 
-GA attributes snapshot dashboard for the T world Shop main pages.
+Snapshot dashboard for the Gentle Monster US main page.
+
+The capture visits:
+
+- `https://www.gentlemonster.com/us/en` as mobile
+- `https://www.gentlemonster.com/us/en` as desktop
+
+It collects elements that have at least one of these tracking attributes:
+
+- `data-category`
+- `data-action`
+- `data-area`
+- `data-label`
+
+GA4 metric lookup is intentionally disabled for now.
 
 ## Local Docker
 
@@ -33,33 +47,25 @@ Check the daily scheduler:
 docker compose logs --tail=50 scheduler
 ```
 
-## Secrets And Data
+## Local Node
+
+```bash
+npm install
+npm run capture
+npm run serve
+```
+
+Open:
+
+```text
+http://127.0.0.1:4173/snapshots/index.html
+```
+
+## Data
 
 Do not commit these files or folders:
 
-- `skt-otw-ua-*.json`
 - `snapshots/`
 - `.env`
-
-The GA4 service account JSON must exist on the host and is mounted into the container as read-only.
-
-## Production On GCP VM
-
-The intended production pattern is:
-
-```text
-GitHub private repository
-  -> GCP Compute Engine VM git pull
-  -> docker compose build
-  -> docker compose up -d app scheduler
-```
-
-Use a GitHub read-only deploy key on the VM for private repository access.
-
-For production without a domain, keep the app bound to localhost and put Nginx HTTPS in front:
-
-```bash
-APP_BIND=127.0.0.1 APP_PORT=4173 DASHBOARD_REQUIRE_HTTPS=true docker compose up -d app scheduler
-```
 
 The scheduler runs capture every day at `10:00 Asia/Seoul` and retries failures.
